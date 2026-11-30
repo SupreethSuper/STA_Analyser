@@ -2,8 +2,9 @@
 
 This script deliberately reuses the feature extractors and the fixed circuit
 split already used by the K-means scripts.  It predicts one of five delay
-classes, where the class boundaries are quintiles computed from the 14
-training designs only.  The seven held-out designs are never used for tuning.
+classes.  Each cross-validation fold computes its class boundaries from its
+fit designs only; the final model uses quintiles computed from all 14 training
+designs.  The seven held-out designs are never used for tuning.
 
 The model-selection score is mean per-design macro F1 from three-fold,
 design-grouped cross-validation.  The final configuration is rerun with
@@ -206,8 +207,8 @@ def _stack_designs(data, designs, class_edges):
     return X, y
 
 
-def _tune_forest(data, full_sizes, designs, class_edges, configs,
-                 n_estimators, max_samples, jobs):
+def _tune_forest(data, full_sizes, designs, configs, n_estimators,
+                 max_samples, jobs):
     """Select settings by design-grouped CV, never by held-out test score."""
     fold_for = _fold_map(designs, full_sizes)
     rows = []
@@ -219,7 +220,11 @@ def _tune_forest(data, full_sizes, designs, class_edges, configs,
         for fold in range(CV_FOLDS):
             fit_designs = [d for d in designs if fold_for[d] != fold]
             validation_designs = [d for d in designs if fold_for[d] == fold]
-            X_fit, y_fit = _stack_designs(data, fit_designs, class_edges)
+            fit_delays = np.concatenate([data[d][1] for d in fit_designs])
+            fold_edges = np.quantile(
+                fit_delays, np.linspace(0, 1, N_CLASSES + 1)[1:-1]
+            )
+            X_fit, y_fit = _stack_designs(data, fit_designs, fold_edges)
             model = _make_forest(
                 config, SAMPLING_SEED, n_estimators, max_samples, jobs
             )
@@ -227,7 +232,7 @@ def _tune_forest(data, full_sizes, designs, class_edges, configs,
             del X_fit, y_fit
             for design in validation_designs:
                 X_valid, delay_valid = data[design]
-                y_valid = _classes(delay_valid, class_edges)
+                y_valid = _classes(delay_valid, fold_edges)
                 prediction = model.predict(X_valid)
                 cm = confusion_matrix(y_valid, prediction, labels=CLASS_IDS)
                 score = _metrics_from_confusion(cm)["macro_f1"]
@@ -435,8 +440,8 @@ def run_task(task_name, task, engine, feature_set, train_designs, test_designs,
     )
     print("Training-derived class boundaries (ns): {}".format(class_edges.tolist()))
     best_config, cv_score, cv_rows = _tune_forest(
-        train, full_sizes, train_designs, class_edges, configs,
-        tune_estimators, max_samples, jobs,
+        train, full_sizes, train_designs, configs, tune_estimators,
+        max_samples, jobs,
     )
     _write_csv(output_dir / "cross_validation.csv", cv_rows)
     print(
