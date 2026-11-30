@@ -84,30 +84,31 @@ def _load_design(task, engine, design, feature_names):
     return X.astype(np.float32, copy=False), delay_ns
 
 
-def _sample_for_cv(X, y, design):
+def _sample_for_cv(X, delay_ns, design):
     """Deterministically cap a design's CV rows while retaining full test data."""
-    if len(y) <= CV_SAMPLE_CAP:
-        return X, y
+    if len(delay_ns) <= CV_SAMPLE_CAP:
+        return X, delay_ns
     # CRC32 avoids Python's process-randomized hash, so each design gets the
     # same sample subset across independent runs.
     seed = SEED + zlib.crc32(design.encode("utf-8"))
     indices = np.sort(
-        np.random.default_rng(seed).choice(len(y), CV_SAMPLE_CAP, replace=False)
+        np.random.default_rng(seed).choice(
+            len(delay_ns), CV_SAMPLE_CAP, replace=False
+        )
     )
-    return X[indices], y[indices]
+    return X[indices], delay_ns[indices]
 
 
-def _tune_tree(train, class_edges):
+def _tune_tree(train):
     """Select tree hyperparameters using three folds grouped by design.
 
-    Every class boundary is computed before this function from training
-    designs only. Folds also contain whole designs, so samples from one design
-    cannot appear in both a fold's fit and validation sets.
+    Each fold's class boundaries are computed from its fit designs only.
+    Folds contain whole designs, so samples from one design cannot appear in
+    both a fold's fit and validation sets.
     """
     cv_data = {}
     for design, (X, delay_ns) in train.items():
-        y = np.digitize(delay_ns, class_edges).astype(np.int8)
-        cv_data[design] = _sample_for_cv(X, y, design)
+        cv_data[design] = _sample_for_cv(X, delay_ns, design)
 
     # Interleave large designs across folds to reduce imbalance in sample
     # counts while preserving design-level separation.
@@ -115,24 +116,40 @@ def _tune_tree(train, class_edges):
     fold_for_design = {
         design: index % CV_FOLDS for index, design in enumerate(designs_by_size)
     }
+    fold_data = []
+    for fold in range(CV_FOLDS):
+        fit_designs = [
+            design for design in train if fold_for_design[design] != fold
+        ]
+        validation_designs = [
+            design for design in train if fold_for_design[design] == fold
+        ]
+        fit_delays = np.concatenate([cv_data[d][1] for d in fit_designs])
+        class_edges = np.quantile(
+            fit_delays, np.linspace(0, 1, N_CLASSES + 1)[1:-1]
+        )
+        X_fit = np.concatenate([cv_data[d][0] for d in fit_designs], axis=0)
+        y_fit = np.concatenate([
+            np.digitize(cv_data[d][1], class_edges).astype(np.int8)
+            for d in fit_designs
+        ])
+        validation_data = [
+            (
+                cv_data[design][0],
+                np.digitize(cv_data[design][1], class_edges).astype(np.int8),
+            )
+            for design in validation_designs
+        ]
+        fold_data.append((X_fit, y_fit, validation_data))
 
     best_config = None
     best_score = -np.inf
     for config in TREE_CONFIGS:
         design_scores = []
-        for fold in range(CV_FOLDS):
-            fit_designs = [
-                design for design in train if fold_for_design[design] != fold
-            ]
-            validation_designs = [
-                design for design in train if fold_for_design[design] == fold
-            ]
-            X_fit = np.concatenate([cv_data[d][0] for d in fit_designs], axis=0)
-            y_fit = np.concatenate([cv_data[d][1] for d in fit_designs], axis=0)
+        for X_fit, y_fit, validation_data in fold_data:
             tree = DecisionTreeClassifier(**config)
             tree.fit(X_fit, y_fit)
-            for design in validation_designs:
-                X_valid, y_valid = cv_data[design]
+            for X_valid, y_valid in validation_data:
                 prediction = tree.predict(X_valid)
                 cm = confusion_matrix(y_valid, prediction, labels=CLASS_IDS)
                 # Score each design equally, rather than allowing a large
@@ -356,14 +373,15 @@ def run_task(folder_name, task, engine, feature_set, train_designs,
         for design in train_designs
     }
     train_delays = np.concatenate([train[design][1] for design in train_designs])
-    # Five equal-frequency bins are derived exclusively from the concatenated
-    # training-design delays and reused unchanged for CV, fit, and test.
+    # CV uses boundaries derived separately from each fold's fit designs.
+    # The final model and held-out evaluation use boundaries from all training
+    # designs.
     class_edges = np.quantile(
         train_delays, np.linspace(0, 1, N_CLASSES + 1)[1:-1]
     )
     print("Training-derived class boundaries (ns):", class_edges.tolist())
 
-    best_params, cv_score = _tune_tree(train, class_edges)
+    best_params, cv_score = _tune_tree(train)
     print("Selected tree settings (design-grouped CV macro F1 {:.4f}): {}".format(
         cv_score, best_params
     ))
