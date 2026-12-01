@@ -7,6 +7,8 @@ the label is the arc's delay 4-vector `e_cell_delays` = [E_rise, E_fall,
 L_rise, L_fall] in ns, scored in ns as train_gnn.py trains it.  Heads are
 fitted in two target spaces, raw ns and asinh(ns / 10 ps), and every head
 appears once per space: 'ridge_l1[asinh]'.
+The shared engine selects local ridge heads as the primary prediction method;
+other heads remain available for comparison.
 
 Features (pre-route only).  Every arc carries its own Liberty tables in the
 512-wide `ef` (8 tables of 7 x 7, index_1 = input slew, index_2 = output
