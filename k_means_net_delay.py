@@ -27,9 +27,11 @@ The search, all of it written as data to results/<script>/:
     k_sweep   the two best (feature set, transform) pairs over k
     engine    random init, restarts, mini-batch, design-balanced sampling
 Each configuration is validated by 3-fold leave-designs-out CV on the 14
-training designs, then refit on all 14 and scored on the 7 test designs.  The
-variant with the best validation R^2 is refit while tracking train and test
-error per iteration; it gets the plots, confusion matrices and cluster tables.
+training designs, then refit on all 14 and scored on the 7 test designs. The
+local ridge head is the primary prediction method: variants are selected by
+its validation R^2, while other heads remain available for comparison. The
+selected variant is refit while tracking train and test error per iteration;
+it gets the plots, confusion matrices and cluster tables.
 
 Classes (confusion matrix, F1): 5 equal-frequency bins of the late-corner
 worst delay max(L_rise, L_fall), bin edges from the training designs.  A
@@ -94,6 +96,7 @@ M_MAX = max(SOFT_MS + tuple(m for m, _ in SOFTRIDGE))
 HEADS = (['mean'] + ['soft_m{}'.format(m) for m in SOFT_MS]
          + ['ridge_l{:g}'.format(l) for l in RIDGE_LAMS]
          + ['softridge_m{}_l{:g}'.format(m, l) for m, l in SOFTRIDGE])
+LOCAL_RIDGE_HEADS = frozenset(h for h in HEADS if h.startswith('ridge_l'))
 CFG_KEYS = ('featset', 'transform', 'k', 'init', 'n_init', 'algorithm', 'sampling')
 BASE = dict(init='k-means++', n_init=1, algorithm='lloyd', sampling='all')
 
@@ -721,8 +724,9 @@ class Runner:
         self.done[name] = vid
         self.flush()
         mine = [r for r in self.rows if r['variant'] == vid and r['head'] != 'vote']
-        b = max(mine, key=lambda r: r['val_r2'])
-        log('[{:3}] {:8} {:48} val R2 {:.4f}  test R2 {:.4f}  ({:18}) trad val {:.4f}  '
+        primary = [r for r in mine if r['head_base'] in LOCAL_RIDGE_HEADS]
+        b = max(primary, key=lambda r: r['val_r2'])
+        log('[{:3}] {:8} {:48} ridge val R2 {:.4f}  test R2 {:.4f}  ({:18}) trad val {:.4f}  '
             'cv {:5.0f}s fit {:5.1f}s it {:3}  [{:.0f} min]'.format(
                 vid, stage, name, b['val_r2'], b['test_r2'], b['head'],
                 max(r['val_r2'] for r in mine if r['head_base'] == 'mean'),
@@ -730,9 +734,11 @@ class Runner:
         return vid
 
     def best(self, heads=None, rows=None):
+        if heads is None:
+            heads = LOCAL_RIDGE_HEADS
         reg = [r for r in rows or self.rows
                if r['head'] != 'vote' and r['stage'] != 'k5'
-               and (heads is None or r['head_base'] in heads)]
+               and r['head_base'] in heads]
         return max(reg, key=lambda r: r['val_r2'])
 
     def search(self):
@@ -743,7 +749,7 @@ class Runner:
                 self.run_cfg(dict(BASE, featset=fs, transform=tf, k=k1), 'screen')
         pairs = {}
         for r in self.rows:
-            if r['head'] != 'vote':
+            if r['head_base'] in LOCAL_RIDGE_HEADS:
                 key = (r['featset'], r['transform'])
                 pairs[key] = max(pairs.get(key, -np.inf), r['val_r2'])
         for fs, tf in sorted(pairs, key=pairs.get, reverse=True)[:2]:
@@ -803,7 +809,8 @@ class Runner:
         sel = self.best()
         trad = self.best(heads={'mean'})
         cfg = {k: sel[k] for k in CFG_KEYS}
-        log('selected (best validation R2): variant {} {} head {}'.format(sel['variant'], cfg_name(cfg), sel['head']))
+        log('selected (best local-ridge validation R2): variant {} {} head {}'.format(
+            sel['variant'], cfg_name(cfg), sel['head']))
         hist = []
         _, info = self.fit_eval(cfg, self.train, {'test': self.test},
                                 history=self.tracker(cfg, sel['head'], hist), keep=True)
@@ -859,7 +866,7 @@ class Runner:
             classes=[dict(cls=names[i], edge_low_ns=float(([0] + list(self.edges))[i]))
                      for i in range(N_CLASSES)],
             class_edges_ns=[float(e) for e in self.edges],
-            selection_rule='highest mean per-design validation R2, 3-fold leave-designs-out CV on the training designs',
+            selection_rule='highest mean per-design validation R2 among local ridge heads, 3-fold leave-designs-out CV on the training designs',
             selected=sel, best_traditional_mean_head=trad, selected_cfg=cfg,
             plot_heads=heads, history_run=info['best_run'],
             n_variants=len(self.done), n_rows=len(self.rows),
