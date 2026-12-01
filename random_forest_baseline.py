@@ -36,6 +36,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+import psutil
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import confusion_matrix
 
@@ -48,6 +49,7 @@ CLASS_LABELS = ["C1", "C2", "C3", "C4", "C5"]
 CV_FOLDS = 3
 SAMPLING_SEED = 42
 DEFAULT_SEEDS = (0, 1, 2, 3, 4, 5, 6)
+PROCESS = psutil.Process()
 
 # These are intentionally modest: model selection happens on the training
 # designs only, while still being practical on a student laptop.
@@ -128,6 +130,11 @@ def _metrics_from_confusion(cm):
         "f1": f1,
         "support": true_support,
     }
+
+
+def _rss_mb():
+    """Return the current process resident set size in MiB."""
+    return PROCESS.memory_info().rss / (1024 ** 2)
 
 
 def _validated_design(task, engine, design, feature_names):
@@ -262,7 +269,8 @@ def _tune_forest(data, full_sizes, designs, configs, n_estimators,
 
 
 def _metric_row(task_name, seed, design, cm, feature_set, config,
-                cv_score, fit_seconds, predict_seconds):
+                cv_score, cv_seconds, fit_seconds, predict_seconds,
+                rss_before_fit_mb, rss_after_fit_mb, rss_after_inference_mb):
     metrics = _metrics_from_confusion(cm)
     row = {
         "task": task_name,
@@ -274,8 +282,12 @@ def _metric_row(task_name, seed, design, cm, feature_set, config,
         "weighted_f1": metrics["weighted_f1"],
         "feature_set": feature_set,
         "cv_macro_f1": cv_score,
+        "cv_seconds": cv_seconds,
         "fit_seconds": fit_seconds,
         "predict_seconds": predict_seconds,
+        "rss_before_fit_mb": rss_before_fit_mb,
+        "rss_after_fit_mb": rss_after_fit_mb,
+        "rss_after_inference_mb": rss_after_inference_mb,
         "params": json.dumps(config, sort_keys=True),
     }
     for index, label in enumerate(CLASS_LABELS):
@@ -288,7 +300,8 @@ def _metric_row(task_name, seed, design, cm, feature_set, config,
 
 def _evaluate_seed(task_name, task, engine, model, seed, test_designs,
                    feature_names, feature_set, class_edges, config,
-                   cv_score, fit_seconds):
+                   cv_score, cv_seconds, fit_seconds, rss_before_fit_mb,
+                   rss_after_fit_mb):
     rows = []
     confusion_rows = []
     pooled_cm = np.zeros((N_CLASSES, N_CLASSES), dtype=np.int64)
@@ -300,11 +313,13 @@ def _evaluate_seed(task_name, task, engine, model, seed, test_designs,
         y_pred = model.predict(X_test).astype(np.int8)
         predict_seconds = time.time() - started
         total_predict_seconds += predict_seconds
+        rss_after_inference_mb = _rss_mb()
         cm = confusion_matrix(y_true, y_pred, labels=CLASS_IDS)
         pooled_cm += cm
         row = _metric_row(
             task_name, seed, design, cm, feature_set, config, cv_score,
-            fit_seconds, predict_seconds,
+            cv_seconds, fit_seconds, predict_seconds, rss_before_fit_mb,
+            rss_after_fit_mb, rss_after_inference_mb,
         )
         rows.append(row)
         print(
@@ -317,7 +332,8 @@ def _evaluate_seed(task_name, task, engine, model, seed, test_designs,
 
     pooled = _metric_row(
         task_name, seed, "POOLED", pooled_cm, feature_set, config, cv_score,
-        fit_seconds, total_predict_seconds,
+        cv_seconds, fit_seconds, total_predict_seconds, rss_before_fit_mb,
+        rss_after_fit_mb, rss_after_inference_mb,
     )
     rows.append(pooled)
     for true_index, true_label in enumerate(CLASS_LABELS):
@@ -412,7 +428,9 @@ def _save_plots(output_dir, task_title, pooled_rows, confusion_matrices,
 def _summary_rows(task_name, pooled_rows):
     rows = []
     for metric in ("accuracy", "macro_f1", "weighted_f1", "fit_seconds",
-                   "predict_seconds"):
+                   "predict_seconds", "cv_seconds",
+                   "rss_before_fit_mb", "rss_after_fit_mb",
+                   "rss_after_inference_mb"):
         values = np.array([row[metric] for row in pooled_rows], dtype=np.float64)
         rows.append(
             {
@@ -439,10 +457,12 @@ def run_task(task_name, task, engine, feature_set, train_designs, test_designs,
         task, engine, train_designs, feature_names, sample_cap
     )
     print("Training-derived class boundaries (ns): {}".format(class_edges.tolist()))
+    cv_started = time.perf_counter()
     best_config, cv_score, cv_rows = _tune_forest(
         train, full_sizes, train_designs, configs, tune_estimators,
         max_samples, jobs,
     )
+    cv_seconds = time.perf_counter() - cv_started
     _write_csv(output_dir / "cross_validation.csv", cv_rows)
     print(
         "Selected by training-only CV: macro F1={:.4f} {}".format(
@@ -464,9 +484,11 @@ def run_task(task_name, task, engine, feature_set, train_designs, test_designs,
         model = _make_forest(
             best_config, seed, final_estimators, max_samples, jobs
         )
+        rss_before_fit_mb = _rss_mb()
         started = time.time()
         model.fit(X_train, y_train)
         fit_seconds = time.time() - started
+        rss_after_fit_mb = _rss_mb()
         print(
             "seed {} fitted {:,} samples in {:.1f}s".format(
                 seed, len(y_train), fit_seconds
@@ -475,7 +497,8 @@ def run_task(task_name, task, engine, feature_set, train_designs, test_designs,
         )
         rows, cms, pooled_cm = _evaluate_seed(
             task_name, task, engine, model, seed, test_designs, feature_names,
-            feature_set, class_edges, best_config, cv_score, fit_seconds,
+            feature_set, class_edges, best_config, cv_score, cv_seconds,
+            fit_seconds, rss_before_fit_mb, rss_after_fit_mb,
         )
         metric_rows.extend(rows)
         confusion_rows.extend(cms)
@@ -513,6 +536,7 @@ def run_task(task_name, task, engine, feature_set, train_designs, test_designs,
         "fit_train_samples": int(len(y_train)),
         "sample_cap_per_design": sample_cap,
         "class_edges_ns": class_edges.tolist(),
+        "cv_seconds": cv_seconds,
         "selection_rule": "highest mean per-design macro F1 from 3-fold design-grouped CV on training designs",
         "cv_macro_f1": cv_score,
         "selected_config": best_config,

@@ -12,6 +12,7 @@ import csv
 import importlib.util
 import json
 import sys
+import time
 import zlib
 from pathlib import Path
 
@@ -19,6 +20,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+import psutil
 from sklearn.metrics import confusion_matrix
 from sklearn.tree import DecisionTreeClassifier, plot_tree
 
@@ -35,6 +37,7 @@ CV_FOLDS = 3
 # final training fit or held-out evaluation, which use every sample.
 CV_SAMPLE_CAP = 40000
 SEED = 42
+PROCESS = psutil.Process()
 
 # Include the template's parameters as a candidate and compare alternatives
 # using only training-design folds, never the held-out test designs.
@@ -202,6 +205,11 @@ def _metrics_from_confusion(cm):
     }
 
 
+def _rss_mb():
+    """Return the current process resident set size in MiB."""
+    return PROCESS.memory_info().rss / (1024 ** 2)
+
+
 def evaluate(y_true, y_pred):
     """Return classification metrics and the fixed five-class confusion matrix.
 
@@ -213,7 +221,8 @@ def evaluate(y_true, y_pred):
 
 
 def _metrics_row(design, cm, params, cv_score, feature_set, train_designs,
-                 class_edges):
+                 class_edges, cv_seconds, fit_seconds, predict_seconds,
+                 rss_before_fit_mb, rss_after_fit_mb, rss_after_inference_mb):
     """Flatten aggregate and per-class scores into one CSV-compatible row."""
     result = _metrics_from_confusion(cm)
     row = {
@@ -224,6 +233,12 @@ def _metrics_row(design, cm, params, cv_score, feature_set, train_designs,
         "weighted_f1": result["weighted_f1"],
         "feature_set": feature_set,
         "cv_macro_f1": cv_score,
+        "cv_seconds": cv_seconds,
+        "training_seconds": fit_seconds,
+        "inference_seconds": predict_seconds,
+        "rss_before_fit_mb": rss_before_fit_mb,
+        "rss_after_fit_mb": rss_after_fit_mb,
+        "rss_after_inference_mb": rss_after_inference_mb,
         "tree_params": json.dumps(params, sort_keys=True),
         "training_designs": ";".join(train_designs),
     }
@@ -381,7 +396,9 @@ def run_task(folder_name, task, engine, feature_set, train_designs,
     )
     print("Training-derived class boundaries (ns):", class_edges.tolist())
 
+    cv_started = time.perf_counter()
     best_params, cv_score = _tune_tree(train)
+    cv_seconds = time.perf_counter() - cv_started
     print("Selected tree settings (design-grouped CV macro F1 {:.4f}): {}".format(
         cv_score, best_params
     ))
@@ -393,8 +410,12 @@ def run_task(folder_name, task, engine, feature_set, train_designs,
     ])
     X_train = np.concatenate([train[design][0] for design in train_designs], axis=0)
     del train
+    rss_before_fit_mb = _rss_mb()
     tree = DecisionTreeClassifier(**best_params)
+    fit_started = time.perf_counter()
     tree.fit(X_train, y_train)
+    fit_seconds = time.perf_counter() - fit_started
+    rss_after_fit_mb = _rss_mb()
     del X_train, y_train
 
     predictions_path = output_dir / "pooled_predictions.csv"
@@ -404,17 +425,24 @@ def run_task(folder_name, task, engine, feature_set, train_designs,
     metric_rows = []
     design_metric_rows = []
     pooled_cm = np.zeros((N_CLASSES, N_CLASSES), dtype=np.int64)
+    total_predict_seconds = 0.0
 
     print("{}: evaluating {} held-out designs".format(task.title, len(test_designs)))
     for design in test_designs:
         X_test, delay_ns = _load_design(task, engine, design, feature_names)
         y_true = np.digitize(delay_ns, class_edges).astype(np.int8)
+        predict_started = time.perf_counter()
         y_pred = tree.predict(X_test).astype(np.int8)
         probabilities = tree.predict_proba(X_test)
+        predict_seconds = time.perf_counter() - predict_started
+        total_predict_seconds += predict_seconds
+        rss_after_inference_mb = _rss_mb()
         metrics, cm = evaluate(y_true, y_pred)
         pooled_cm += cm
         metric_row = _metrics_row(
-            design, cm, best_params, cv_score, feature_set, train_designs, class_edges
+            design, cm, best_params, cv_score, feature_set, train_designs,
+            class_edges, cv_seconds, fit_seconds, predict_seconds,
+            rss_before_fit_mb, rss_after_fit_mb, rss_after_inference_mb,
         )
         metric_rows.append(metric_row)
         design_metric_rows.append(metric_row)
@@ -431,7 +459,9 @@ def run_task(folder_name, task, engine, feature_set, train_designs,
     # weighting designs equally; the resulting summary is sample-weighted.
     metric_rows.append(_metrics_row(
         "POOLED", pooled_cm, best_params, cv_score, feature_set,
-        train_designs, class_edges,
+        train_designs, class_edges, cv_seconds, fit_seconds,
+        total_predict_seconds, rss_before_fit_mb, rss_after_fit_mb,
+        rss_after_inference_mb,
     ))
     _write_metrics(output_dir / "metrics.csv", metric_rows)
     _save_visualizations(output_dir, tree, feature_names, pooled_cm, design_metric_rows)

@@ -55,6 +55,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import psutil
 from sklearn.cluster import KMeans, MiniBatchKMeans, kmeans_plusplus
 from sklearn.linear_model import Ridge
 from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
@@ -99,6 +100,7 @@ HEADS = (['mean'] + ['soft_m{}'.format(m) for m in SOFT_MS]
 LOCAL_RIDGE_HEADS = frozenset(h for h in HEADS if h.startswith('ridge_l'))
 CFG_KEYS = ('featset', 'transform', 'k', 'init', 'n_init', 'algorithm', 'sampling')
 BASE = dict(init='k-means++', n_init=1, algorithm='lloyd', sampling='all')
+PROCESS = psutil.Process()
 
 # ====================================================== the sklearn engine
 ENGINE = 'sklearn'
@@ -405,14 +407,13 @@ def f1_from_cm(cm):
     """(accuracy, macro F1, weighted F1, (precision, recall, f1) per class)
     of a confusion matrix.  sklearn.metrics scores its cells as (true,
     predicted) samples weighted by their counts, so per-design matrices can
-    be summed and scored once; empty cells are left out, so the macro mean is
-    over the classes present in truth or prediction, as f1_score averages."""
+    be summed and scored once. Macro F1 always includes all five classes."""
     t, p = np.divmod(np.arange(N_CLASSES ** 2), N_CLASSES)
     w = np.asarray(cm).ravel()
     t, p, w = t[w > 0], p[w > 0], w[w > 0]
     return (accuracy_score(t, p, sample_weight=w),
-            f1_score(t, p, average='macro', sample_weight=w, zero_division=0),
-            f1_score(t, p, average='weighted', sample_weight=w, zero_division=0),
+            f1_score(t, p, labels=CLS, average='macro', sample_weight=w, zero_division=0),
+            f1_score(t, p, labels=CLS, average='weighted', sample_weight=w, zero_division=0),
             precision_recall_fscore_support(t, p, labels=CLS, sample_weight=w, zero_division=0)[:3])
 
 
@@ -469,6 +470,11 @@ class Score:
             if 'r2_allpin' in self.per[0]:
                 out['r2_allpin'] = float(np.mean([r['r2_allpin'] for r in self.per]))
         return out
+
+
+def rss_mb():
+    """Return the current process resident set size in MiB."""
+    return PROCESS.memory_info().rss / (1024 ** 2)
 
 
 def majority(lab, k, cls):
@@ -632,6 +638,8 @@ class Runner:
         """Fit one clustering configuration on fit_designs and score every
         head on each named design set.  Returns ({(set, head): Score}, info)."""
         task = self.task
+        model_fit_started = time.perf_counter()
+        rss_before_fit_mb = rss_mb()
         X, Y, offs = self.stack(fit_designs, cfg['featset'], cfg['sampling'])
         prep = Prep(task, cfg['featset'], cfg['transform']).fit(X)
         Xs = prep(X)
@@ -650,12 +658,19 @@ class Runner:
             T = fwd(Y)
             heads[sp] = (Heads(C, Xs, nn, T),(float(T.min()), float(T.max())))
         vote = majority(lab, len(C), self.classes(Y))
+        model_fit_seconds = time.perf_counter() - model_fit_started
+        rss_after_fit_mb = rss_mb()
+        info.update(model_fit_s=model_fit_seconds,
+                    rss_before_fit_mb=rss_before_fit_mb,
+                    rss_after_fit_mb=rss_after_fit_mb)
         if keep:
             info.update(prep=prep, centers=C, lab_fit=lab, Y_fit=Y, vote=vote)
         reuse = cfg['sampling'] == 'all'
         scores, kept = {}, {}
+        inference_seconds = {st: 0.0 for st in sets}
         for st, designs in sets.items():
             for d in designs:
+                predict_started = time.perf_counter()
                 if reuse and d in offs:
                     lo, hi = offs[d]
                     Xd, Yd, nnd = Xs[lo:hi], Y[lo:hi], (nn[0][lo:hi], nn[1][lo:hi])
@@ -666,11 +681,15 @@ class Runner:
                 block = self.data[d]
                 c_true = self.classes(Yd)
                 preds = self.predict_heads(heads, Xd, nnd)
+                predict_seconds = time.perf_counter() - predict_started
+                inference_seconds[st] += predict_seconds
                 for h, P in preds.items():
                     rec, cm, sums = design_scores(task, block, Yd, P, c_true, self.classes(P))
+                    rec['inference_s'] = predict_seconds
                     scores.setdefault((st, h), Score()).add(d, rec, cm, sums)
                 c_vote = vote[nnd[0][:, 0]]
                 rec, cm, _ = design_scores(task, block, Yd, None, c_true, c_vote)
+                rec['inference_s'] = predict_seconds
                 scores.setdefault((st, 'vote'), Score()).add(d, rec, cm, None)
                 if keep and st == 'test':
                     k_ = kept.setdefault(st, {'y': [], 'pred': {}, 'vote': [], 'lab': [], 'xy': []})
@@ -685,6 +704,8 @@ class Runner:
                                  'lab': np.concatenate(v['lab']), 'xy': np.concatenate(v['xy']),
                                  'pred': {h: np.concatenate(p) for h, p in v['pred'].items()}}
                             for st, v in kept.items()}
+        info.update(inference_s_by_set=inference_seconds,
+                    rss_after_inference_mb=rss_mb())
         return scores, info
 
     # ------------------------------------------------ one configuration
@@ -718,7 +739,12 @@ class Runner:
                     row['{}_{}'.format(st, m)] = v
                 for rec in scores[(st, h)].per:
                     self.per_design.append(dict(variant=vid, set=st, head=h, **rec))
-            row.update(fit_s=info['fit_s'], n_iter=info['n_iter'], inertia=info['inertia'],
+            row.update(fit_s=info['fit_s'], model_fit_s=info['model_fit_s'],
+                       inference_s=info['inference_s_by_set'].get('test', 0.0),
+                       rss_before_fit_mb=info['rss_before_fit_mb'],
+                       rss_after_fit_mb=info['rss_after_fit_mb'],
+                       rss_after_inference_mb=info['rss_after_inference_mb'],
+                       n_iter=info['n_iter'], inertia=info['inertia'],
                        n_fit=info['n_fit'], cv_s=cv_s)
             self.rows.append(row)
         self.done[name] = vid
