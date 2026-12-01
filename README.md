@@ -1,7 +1,7 @@
 # STA_analyser
 The main aim of the project is to create STA analyser software, for general purpose application, but software should be optimised for GPU STA analysis
 
-Four models predict sky130 timing (net delay, cell delay, arrival time) from gate-level
+Five models predict sky130 timing (net delay, cell delay, arrival time) from gate-level
 timing graphs. Each one trains, validates and tests on whole designs: 21 OpenLane benchmarks
 plus blocks of five open-source GPUs, all on the SkyWater 130 nm PDK (`sky130_fd_sc_hd`).
 
@@ -11,6 +11,7 @@ plus blocks of five open-source GPUs, all on the SkyWater 130 nm PDK (`sky130_fd
 | K-means + per-cluster heads | `k_means_net_delay.py`, `k_means_Cell_delay.py` | net / cell delay (R², 5-class F1) |
 | Decision tree | `decision_tree.py` | 5 delay classes (macro F1) |
 | Random forest | `random_forest_baseline.py` | 5 delay classes (macro F1, mean ± std over seeds) |
+| ODHD (one-class hyperdimensional outlier detection) | `slack_hd.py` | 5 delay classes from similarity to a "normal" prototype; similarity < R1 = violation |
 
 ## Project layout
 
@@ -161,6 +162,7 @@ python compare_approaches.py --verdict-only --apply   # (or) write the winner to
 - k-means net and cell R²
 - tree net and cell macro F1
 - forest net and cell macro F1
+- ODHD net and cell macro F1
 
 The approach with the most votes wins. A tie goes to the GNN arrival-time R². The results go to
 `results/approach_comparison/comparison.csv` and `verdict.json`.
@@ -169,7 +171,7 @@ The approach with the most votes wins. A tie goes to the GNN arrival-time R². T
 ```
 python run_pipeline.py --epochs 3
 ```
-This runs all four models: the GNN for 3 epochs, validated every epoch; k-means capped at 3
+This runs all five models: the GNN for 3 epochs, validated every epoch; k-means capped at 3
 iterations; the tree and forest in full. It then checks that every expected output file exists and
 prints val/test metrics. Output goes to `results/pipeline_approach<A>_ep3/`, plus
 `pipeline_summary.json` / `.csv`. Use `--gnn-resident N` to keep at most N graphs per split in RAM.
@@ -185,6 +187,7 @@ python k_means_net_delay.py --approach 1 [--max-iter N]        # results/k_means
 python k_means_Cell_delay.py --approach 1                      # results/k_means_Cell_delay_approach1/
 python decision_tree.py --approach 1                           # results/decision_tree_approach1/
 python random_forest_baseline.py --approach 1                  # results/random_forest_baseline_approach1/
+python slack_hd.py --approach 1                                # results/slack_hd_approach1/
 python check_tree_forest_output.py                             # proves the tree/forest are classifiers (quick split)
 ```
 Each result folder contains:

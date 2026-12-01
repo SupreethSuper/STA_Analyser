@@ -17,6 +17,7 @@ votes wins; a tie goes to the higher GNN arrival-time R^2.
     kmeans_net   test_r2          kmeans_cell  test_r2
     dt           net_delay_test_macro_f1, cell_delay_test_macro_f1
     rf           net_delay_test_macro_f1, cell_delay_test_macro_f1
+    odhd         net_delay_test_macro_f1, cell_delay_test_macro_f1
 
 Caveat (printed with the verdict): the approaches hold out different GPUs, so
 their test sets differ.  The vote says which arrangement of the same designs
@@ -45,6 +46,8 @@ VOTE_METRICS = [
     ('dt', 'cell_delay_test_macro_f1'),
     ('rf', 'net_delay_test_macro_f1'),
     ('rf', 'cell_delay_test_macro_f1'),
+    ('odhd', 'net_delay_test_macro_f1'),
+    ('odhd', 'cell_delay_test_macro_f1'),
 ]
 TIEBREAK = ('gnn', 'test_at_r2')
 CAVEAT = ('The approaches hold out different GPUs (approach 1 tests on Titan + Nyuzi, approach 2 on '

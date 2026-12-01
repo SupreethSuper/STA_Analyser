@@ -10,6 +10,7 @@ Models (each runs in its own process, with this interpreter):
   kmeans_cell  k_means_Cell_delay.py  --max-iter N
   dt           decision_tree.py       (no epochs: always a full fit)
   rf           random_forest_baseline.py (no epochs: --rf-seeds / --rf-trees)
+  odhd         slack_hd.py            (one-class hyperdimensional; no epochs)
 
 Everything goes to results/pipeline_approach<A>[_ep<N>]/<model>/ (paths.RESULTS_DIR),
 plus pipeline_summary.json / .csv with the headline validation and test
@@ -26,7 +27,7 @@ from pathlib import Path
 import paths
 
 HERE = Path(__file__).resolve().parent
-MODELS = ('gnn', 'kmeans_net', 'kmeans_cell', 'dt', 'rf')
+MODELS = ('gnn', 'kmeans_net', 'kmeans_cell', 'dt', 'rf', 'odhd')
 
 EXPECTED = {
     'gnn': ['history.csv', 'per_design.csv', 'summary.json', 'loss_curves.png', 'checkpoints/best.pth',
@@ -43,6 +44,10 @@ EXPECTED = {
                                        'validation_tuning.csv', 'confusion_matrix.csv', 'metadata.json',
                                        'seed_scores.png', 'confusion_matrix.png', 'feature_importance.png')],
 }
+EXPECTED['odhd'] = ['split.json'] + ['{}/{}'.format(t, f) for t in ('net_delay', 'cell_delay')
+                                     for f in ('metrics.csv', 'val_metrics.csv', 'tuning.csv', 'pooled_predictions.csv',
+                                               'metadata.json', 'confusion_matrix.png', 'design_macro_f1.png',
+                                               'similarity_by_class.png')]
 EXPECTED['kmeans_cell'] = EXPECTED['kmeans_net']
 
 
@@ -73,6 +78,8 @@ def command(model, approach, out, a):
         if a.rf_trees:
             cmd += ['--n-estimators', str(a.rf_trees)]
         return cmd
+    if model == 'odhd':
+        return py + [str(HERE / 'slack_hd.py'), '--approach', approach, '--out', str(out)]
     raise ValueError(model)
 
 
@@ -114,7 +121,7 @@ def headline(model, out):
         m.update(val_r2=sel['val_r2'], test_r2=sel['test_r2'], test_r2_paper=sel.get('test_r2_paper'),
                  val_macro_f1=sel.get('val_f1_macro'), test_macro_f1=sel.get('test_f1_macro'),
                  head=sel['head'], k=sel.get('k'), n_iter=sel.get('n_iter'))
-    elif model in ('dt', 'rf'):
+    elif model in ('dt', 'rf', 'odhd'):
         for task in ('net_delay', 'cell_delay'):
             m['{}_val_macro_f1'.format(task)] = _mean_design_f1(out / task / 'val_metrics.csv')
             m['{}_test_macro_f1'.format(task)] = _mean_design_f1(out / task / 'metrics.csv')
