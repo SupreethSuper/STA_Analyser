@@ -12,6 +12,9 @@ import time
 import zlib
 from pathlib import Path
 
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import psutil
 from sklearn.metrics import confusion_matrix
@@ -24,11 +27,17 @@ N_CLASSES = 5
 CLASS_IDS = np.arange(N_CLASSES)
 CLASS_LABELS = ["C1", "C2", "C3", "C4", "C5"]
 CV_FOLDS = 3
+# A 10,000-dimensional code gives random bipolar vectors low accidental
+# similarity while keeping prototype comparisons to only five dot products.
 DIMENSION = 10000
+# Scalar features are quantized into ordinal levels before hypervector coding.
 N_LEVELS = 64
 EPOCHS = 10
 LEARNING_RATE = 0.1
+# Retaining every encoded training row would require 10,000 bytes per sample.
+# A deterministic per-design cap bounds memory while preserving circuit balance.
 TRAIN_SAMPLE_CAP_PER_DESIGN = 1024
+# Encoding is batched so temporary bundles do not scale with the full dataset.
 BATCH_SIZE = 256
 SEED = 42
 PROCESS = psutil.Process()
@@ -40,6 +49,8 @@ def _rss_mb():
 
 
 def _class_edges(delays):
+    # Equal-frequency boundaries match decision_tree.py. Callers pass only
+    # training delays (and only the fit designs during cross-validation).
     return np.quantile(delays, np.linspace(0, 1, N_CLASSES + 1)[1:-1])
 
 
@@ -50,6 +61,8 @@ def _classes(delays, edges):
 def _sample_indices(n_samples, design):
     if n_samples <= TRAIN_SAMPLE_CAP_PER_DESIGN:
         return np.arange(n_samples)
+    # Stable per-design sampling makes folds and repeated runs comparable
+    # without letting large circuits dominate the training sample.
     seed = (SEED + zlib.crc32(design.encode("utf-8"))) % (2 ** 32)
     return np.sort(np.random.default_rng(seed).choice(
         n_samples, TRAIN_SAMPLE_CAP_PER_DESIGN, replace=False
@@ -78,6 +91,10 @@ class ODHDClassifier:
         self.seed = seed
 
     def _encode_batch(self, X):
+        # Each scalar selects one level code; elementwise multiplication with
+        # its feature code binds value identity and feature identity together.
+        # Summing the bound codes is HD superposition; its sign restores a
+        # fixed bipolar (-1, +1) representation for the next stage.
         bundle = np.zeros((len(X), self.dimension), dtype=np.int16)
         for feature in range(self.n_features_in_):
             bins = np.searchsorted(
@@ -87,6 +104,8 @@ class ODHDClassifier:
         return np.where(bundle >= 0, 1, -1).astype(np.int8)
 
     def _encode_all(self, X):
+        # Keep a compact bipolar matrix for the training subset. Batch-local
+        # int16 bundles avoid allocating (samples x features x dimensions).
         encoded = np.empty((len(X), self.dimension), dtype=np.int8)
         for start in range(0, len(X), self.batch_size):
             stop = min(start + self.batch_size, len(X))
@@ -102,14 +121,22 @@ class ODHDClassifier:
             raise ValueError("ODHD training data contains invalid features or classes")
 
         self.n_features_in_ = X.shape[1]
+        # Quantile edges are learned from this fit call only. In CV this is
+        # strictly the fold's fit designs; validation and test values never
+        # affect how numeric inputs are assigned to hypervector levels.
         quantiles = np.linspace(0, 1, self.levels + 1)[1:-1]
         self.bin_edges_ = np.quantile(X, quantiles, axis=0).astype(np.float32)
 
         rng = np.random.default_rng(self.seed)
         bipolar = np.array([-1, 1], dtype=np.int8)
+        # A feature code binds the same scalar level differently for each
+        # column, so equal numeric values in different features stay distinct.
         self.feature_hv_ = rng.choice(
             bipolar, size=(self.n_features_in_, self.dimension)
         )
+        # Adjacent scalar levels should have similar codes. Starting from one
+        # random base and progressively flipping dimensions creates that
+        # ordinal similarity, unlike independent random codes per level.
         base_level = rng.choice(bipolar, size=self.dimension)
         flip_order = rng.permutation(self.dimension)
         self.level_hv_ = np.empty((self.levels, self.dimension), dtype=np.int8)
@@ -119,6 +146,8 @@ class ODHDClassifier:
             self.level_hv_[level, flip_order[:n_flips]] *= -1
 
         encoded = self._encode_all(X)
+        # The initial prototype is the class superposition: sum member codes,
+        # then normalize so cosine comparison is not biased by class size.
         class_counts = np.bincount(y, minlength=N_CLASSES)
         self.observed_classes_ = class_counts > 0
         prototypes = np.zeros((N_CLASSES, self.dimension), dtype=np.float32)
@@ -128,6 +157,10 @@ class ODHDClassifier:
                 prototypes[class_id] = members.sum(axis=0, dtype=np.float32)
         prototypes = _normalize_rows(prototypes)
 
+        # Fine-tune with a batch perceptron-style correction. A mistaken
+        # example pulls its true prototype toward the sample and pushes the
+        # predicted prototype away; all updates are accumulated before each
+        # epoch's normalization to avoid order-dependent online updates.
         for _ in range(self.epochs):
             positive = np.zeros_like(prototypes)
             negative = np.zeros_like(prototypes)
@@ -137,7 +170,11 @@ class ODHDClassifier:
                 stop = min(start + self.batch_size, len(encoded))
                 batch = encoded[start:stop]
                 targets = y[start:stop]
+                # Bipolar sample norms are constant, and prototypes are
+                # unit-normalized, so these dot products rank cosine scores.
                 similarities = batch @ prototypes.T
+                # A fold can lack a class; its zero prototype must not win
+                # merely because every observed-class score is negative.
                 similarities[:, ~self.observed_classes_] = -np.inf
                 predictions = similarities.argmax(axis=1)
                 mistakes = predictions != targets
@@ -164,8 +201,12 @@ class ODHDClassifier:
                     update += positive[class_id] / class_counts[class_id]
                 if negative_counts[class_id]:
                     update -= negative[class_id] / class_counts[class_id]
+                # Scale by dimension because a sum of D bipolar components
+                # has magnitude proportional to sqrt(D); this keeps the
+                # learning rate stable when the configured dimension changes.
                 update /= np.sqrt(self.dimension)
                 prototypes[class_id] += self.learning_rate * update
+            # Re-normalization restores cosine geometry after each update.
             prototypes = _normalize_rows(prototypes)
 
         self.prototypes_ = prototypes
@@ -177,6 +218,8 @@ class ODHDClassifier:
             raise ValueError("ODHD prediction features have an unexpected shape")
         if not np.isfinite(X).all():
             raise ValueError("ODHD prediction features contain non-finite values")
+        # Encode and score in batches: held-out designs can contain far more
+        # arcs than the bounded training subset.
         predictions = np.empty(len(X), dtype=np.int8)
         for start in range(0, len(X), self.batch_size):
             stop = min(start + self.batch_size, len(X))
@@ -188,6 +231,8 @@ class ODHDClassifier:
 
 
 def _fold_map(designs, full_sizes):
+    # Interleave large designs so fold sizes are less skewed, while every
+    # design remains wholly in one validation fold.
     ordered = sorted(designs, key=lambda design: -full_sizes[design])
     return {design: index % CV_FOLDS for index, design in enumerate(ordered)}
 
@@ -239,17 +284,30 @@ def _metrics_row(design, cm, cv_score, cv_seconds, fit_seconds,
     return row
 
 
-def _confusion_rows(design, cm):
-    return [
-        {
-            "design": design,
-            "true_class": CLASS_LABELS[true_index],
-            "predicted_class": CLASS_LABELS[predicted_index],
-            "count": int(cm[true_index, predicted_index]),
-        }
-        for true_index in range(N_CLASSES)
-        for predicted_index in range(N_CLASSES)
-    ]
+def _save_confusion_matrix(path, cm):
+    # Plot the pooled held-out counts; the per-design matrices are retained in
+    # metrics.csv so the image remains a readable single summary.
+    fig, ax = plt.subplots(figsize=(6, 5))
+    image = ax.imshow(cm, cmap="Blues")
+    fig.colorbar(image, ax=ax, label="samples")
+    ax.set_xticks(CLASS_IDS, CLASS_LABELS)
+    ax.set_yticks(CLASS_IDS, CLASS_LABELS)
+    ax.set(
+        xlabel="predicted class",
+        ylabel="true class",
+        title="Pooled held-out ODHD confusion matrix",
+    )
+    threshold = cm.max() / 2 if cm.size else 0
+    for row in range(N_CLASSES):
+        for column in range(N_CLASSES):
+            ax.text(
+                column, row, str(int(cm[row, column])),
+                ha="center", va="center",
+                color="white" if cm[row, column] > threshold else "black",
+            )
+    fig.tight_layout()
+    fig.savefig(path, dpi=220, bbox_inches="tight")
+    plt.close(fig)
 
 
 def _sampled_training_data(task, engine, designs, feature_names):
@@ -261,6 +319,8 @@ def _sampled_training_data(task, engine, designs, feature_names):
             task, engine, design, feature_names
         )
         full_sizes[design] = len(delays)
+        # Preserve every training delay for quantile boundaries, but retain
+        # only the deterministic feature sample needed by the HD encoder.
         all_delays.append(delays)
         selected = _sample_indices(len(delays), design)
         data[design] = (X[selected], delays[selected], delays)
@@ -281,6 +341,8 @@ def _cross_validate(data, full_sizes, designs):
     for fold in range(CV_FOLDS):
         fit_designs = [d for d in designs if fold_for[d] != fold]
         validation_designs = [d for d in designs if fold_for[d] == fold]
+        # Use full delays from fit designs for the fold's target boundaries;
+        # class labels on both fit and validation samples share these edges.
         fold_edges = _class_edges(np.concatenate([data[d][2] for d in fit_designs]))
         X_fit = np.concatenate([data[d][0] for d in fit_designs], axis=0)
         y_fit = np.concatenate([
@@ -331,6 +393,8 @@ def run_task(task_name, task, engine, feature_set, train_designs,
     train, full_sizes, train_delays = _sampled_training_data(
         task, engine, train_designs, feature_names
     )
+    # Final target classes use all training-design delays. Test delays are
+    # loaded later only for evaluation and never enter these boundaries.
     class_edges = _class_edges(train_delays)
     del train_delays
     cv_score, cv_seconds, cv_rows = _cross_validate(
@@ -350,6 +414,7 @@ def run_task(task_name, task, engine, feature_set, train_designs,
     ])
     rss_before_fit_mb = _rss_mb()
     model = ODHDClassifier(seed=SEED)
+    # Report final-fit time separately from the design-grouped CV work above.
     fit_started = time.perf_counter()
     model.fit(X_train, y_train)
     fit_seconds = time.perf_counter() - fit_started
@@ -357,7 +422,6 @@ def run_task(task_name, task, engine, feature_set, train_designs,
     del X_train, y_train, train
 
     metrics_rows = []
-    confusion_rows = []
     pooled_cm = np.zeros((N_CLASSES, N_CLASSES), dtype=np.int64)
     total_inference_seconds = 0.0
     for design in test_designs:
@@ -377,7 +441,6 @@ def run_task(task_name, task, engine, feature_set, train_designs,
             rss_before_fit_mb, rss_after_fit_mb, rss_after_inference_mb,
             class_edges, feature_set, train_designs,
         ))
-        confusion_rows.extend(_confusion_rows(design, cm))
         metrics = tree_pipeline._metrics_from_confusion(cm)
         print(
             "  {}: n={} accuracy={:.4f} macro_f1={:.4f} inference={:.2f}s".format(
@@ -393,9 +456,10 @@ def run_task(task_name, task, engine, feature_set, train_designs,
         total_inference_seconds, rss_before_fit_mb, rss_after_fit_mb,
         rss_after_inference_mb, class_edges, feature_set, train_designs,
     ))
-    confusion_rows.extend(_confusion_rows("POOLED", pooled_cm))
     _write_rows(output_dir / "metrics.csv", metrics_rows)
-    _write_rows(output_dir / "confusion_matrix.csv", confusion_rows)
+    _save_confusion_matrix(output_dir / "confusion_matrix.png", pooled_cm)
+    # Keep the exact configuration and split beside the metrics so results
+    # can be interpreted without relying on the script's current defaults.
     (output_dir / "metadata.json").write_text(json.dumps({
         "task": task.title,
         "feature_set": feature_set,
@@ -428,6 +492,8 @@ def run_task(task_name, task, engine, feature_set, train_designs,
 
 
 def main():
+    # Reuse the same feature-extraction modules and canonical design keys as
+    # decision_tree.py; only the classifier and output directory differ.
     net_delay_file, cell_delay_file = paths.paths().dependency_paths()
     net_engine = tree_pipeline._load_module("odhd_net_kmeans", net_delay_file)
     cell_module = tree_pipeline._load_module("odhd_cell_kmeans", cell_delay_file)
