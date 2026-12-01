@@ -1,13 +1,20 @@
 """Train decision trees for the existing net- and cell-delay features.
 
-The K-means modules provide feature extraction and their shared fixed design
-split. This script uses the extracted features directly for classification:
-five delay classes are defined by training-only quantiles, tree settings are
-selected with design-grouped cross-validation, and the final models are
-evaluated on the seven held-out designs. Results for each task are written
-under results/net_delay and results/cell_delay.
+The K-means modules provide feature extraction; the train / validation /
+test design split comes from paths.py (--approach; benchmarks + hardened GPU
+blocks). This script uses the extracted features directly for
+classification: five delay classes are defined by training-only quantiles,
+tree settings are selected on the validation designs, and the final model is
+evaluated on the held-out test designs. Results for each task are written
+under results/decision_tree_approach<A>/net_delay and .../cell_delay:
+metrics.csv (test designs + POOLED), val_metrics.csv (validation designs +
+POOLED), tuning.csv, pooled_predictions.csv and the plots.
+
+    ../.venv312/Scripts/python.exe decision_tree.py                 # paths.APPROACH
+    ../.venv312/Scripts/python.exe decision_tree.py --approach 2
 """
 
+import argparse
 import csv
 import importlib.util
 import json
@@ -30,14 +37,13 @@ import paths
 N_CLASSES = 5
 CLASS_IDS = np.arange(N_CLASSES)
 CLASS_LABELS = ["C1", "C2", "C3", "C4", "C5"]
-CV_FOLDS = 3
-# Bound cross-validation cost on very large designs. This does not limit the
-# final training fit or held-out evaluation, which use every sample.
-CV_SAMPLE_CAP = 40000
+# Bound tuning cost on very large designs. This does not limit the final
+# training fit or the held-out evaluation, which use every sample.
+TUNE_SAMPLE_CAP = 40000
 SEED = 42
 
 # Include the template's parameters as a candidate and compare alternatives
-# using only training-design folds, never the held-out test designs.
+# using only the validation designs, never the held-out test designs.
 TREE_CONFIGS = [
     {"criterion": criterion, "max_depth": depth, "min_samples_split": split,
      "min_samples_leaf": leaf, "random_state": SEED}
@@ -84,68 +90,60 @@ def _load_design(task, engine, design, feature_names):
     return X.astype(np.float32, copy=False), delay_ns
 
 
-def _sample_for_cv(X, y, design):
-    """Deterministically cap a design's CV rows while retaining full test data."""
-    if len(y) <= CV_SAMPLE_CAP:
+def _sample_for_tuning(X, y, design):
+    """Deterministically cap a design's tuning rows while retaining full test data."""
+    if len(y) <= TUNE_SAMPLE_CAP:
         return X, y
     # CRC32 avoids Python's process-randomized hash, so each design gets the
     # same sample subset across independent runs.
     seed = SEED + zlib.crc32(design.encode("utf-8"))
     indices = np.sort(
-        np.random.default_rng(seed).choice(len(y), CV_SAMPLE_CAP, replace=False)
+        np.random.default_rng(seed).choice(len(y), TUNE_SAMPLE_CAP, replace=False)
     )
     return X[indices], y[indices]
 
 
-def _tune_tree(train, class_edges):
-    """Select tree hyperparameters using three folds grouped by design.
+def _tune_tree(train, val, class_edges):
+    """Select tree hyperparameters on the validation designs.
 
     Every class boundary is computed before this function from training
-    designs only. Folds also contain whole designs, so samples from one design
-    cannot appear in both a fold's fit and validation sets.
+    designs only. Each candidate is fit on the (capped) training designs and
+    scored by mean per-design macro F1 on the validation designs, so whole
+    designs separate fitting from selection and the test designs are never
+    consulted.
     """
-    cv_data = {}
-    for design, (X, delay_ns) in train.items():
-        y = np.digitize(delay_ns, class_edges).astype(np.int8)
-        cv_data[design] = _sample_for_cv(X, y, design)
+    def capped(data):
+        out = {}
+        for design, (X, delay_ns) in data.items():
+            y = np.digitize(delay_ns, class_edges).astype(np.int8)
+            out[design] = _sample_for_tuning(X, y, design)
+        return out
 
-    # Interleave large designs across folds to reduce imbalance in sample
-    # counts while preserving design-level separation.
-    designs_by_size = sorted(train, key=lambda design: -len(train[design][1]))
-    fold_for_design = {
-        design: index % CV_FOLDS for index, design in enumerate(designs_by_size)
-    }
+    fit_data, val_data = capped(train), capped(val)
+    X_fit = np.concatenate([fit_data[d][0] for d in fit_data], axis=0)
+    y_fit = np.concatenate([fit_data[d][1] for d in fit_data], axis=0)
 
     best_config = None
     best_score = -np.inf
+    rows = []
     for config in TREE_CONFIGS:
+        tree = DecisionTreeClassifier(**config)
+        tree.fit(X_fit, y_fit)
         design_scores = []
-        for fold in range(CV_FOLDS):
-            fit_designs = [
-                design for design in train if fold_for_design[design] != fold
-            ]
-            validation_designs = [
-                design for design in train if fold_for_design[design] == fold
-            ]
-            X_fit = np.concatenate([cv_data[d][0] for d in fit_designs], axis=0)
-            y_fit = np.concatenate([cv_data[d][1] for d in fit_designs], axis=0)
-            tree = DecisionTreeClassifier(**config)
-            tree.fit(X_fit, y_fit)
-            for design in validation_designs:
-                X_valid, y_valid = cv_data[design]
-                prediction = tree.predict(X_valid)
-                cm = confusion_matrix(y_valid, prediction, labels=CLASS_IDS)
-                # Score each design equally, rather than allowing a large
-                # design to dominate the hyperparameter choice by row count.
-                design_scores.append(_metrics_from_confusion(cm)["macro_f1"])
-
+        for design, (X_valid, y_valid) in val_data.items():
+            prediction = tree.predict(X_valid)
+            cm = confusion_matrix(y_valid, prediction, labels=CLASS_IDS)
+            # Score each design equally, rather than allowing a large
+            # design to dominate the hyperparameter choice by row count.
+            design_scores.append(_metrics_from_confusion(cm)["macro_f1"])
         score = float(np.mean(design_scores))
-        print("CV macro F1 {:.4f}: {}".format(score, config))
+        rows.append({"params": json.dumps(config, sort_keys=True), "val_macro_f1": score})
+        print("validation macro F1 {:.4f}: {}".format(score, config))
         if score > best_score:
             best_score = score
             best_config = config
 
-    return best_config, best_score
+    return best_config, best_score, rows
 
 
 def _metrics_from_confusion(cm):
@@ -195,7 +193,7 @@ def evaluate(y_true, y_pred):
     return _metrics_from_confusion(cm), cm
 
 
-def _metrics_row(design, cm, params, cv_score, feature_set, train_designs,
+def _metrics_row(design, cm, params, val_score, feature_set, train_designs,
                  class_edges):
     """Flatten aggregate and per-class scores into one CSV-compatible row."""
     result = _metrics_from_confusion(cm)
@@ -206,7 +204,7 @@ def _metrics_row(design, cm, params, cv_score, feature_set, train_designs,
         "macro_f1": result["macro_f1"],
         "weighted_f1": result["weighted_f1"],
         "feature_set": feature_set,
-        "cv_macro_f1": cv_score,
+        "val_macro_f1": val_score,
         "tree_params": json.dumps(params, sort_keys=True),
         "training_designs": ";".join(train_designs),
     }
@@ -279,7 +277,7 @@ def _write_predictions(path, design, delay_ns, true_classes, predicted_classes,
 def _save_visualizations(output_dir, tree, feature_names, pooled_cm, design_rows):
     """Save tree, pooled confusion, per-design score, and feature plots."""
     # Limit the displayed tree depth for readability; the fitted estimator
-    # itself remains at the CV-selected maximum depth.
+    # itself remains at the validation-selected maximum depth.
     fig, ax = plt.subplots(figsize=(24, 12))
     plot_tree(
         tree,
@@ -294,7 +292,7 @@ def _save_visualizations(output_dir, tree, feature_names, pooled_cm, design_rows
     fig.savefig(output_dir / "decision_tree.png", dpi=250, bbox_inches="tight")
     plt.close(fig)
 
-    # Counts in this matrix are pooled over all seven held-out designs.
+    # Counts in this matrix are pooled over all held-out test designs.
     fig, ax = plt.subplots(figsize=(6, 5))
     image = ax.imshow(pooled_cm, cmap="Blues")
     fig.colorbar(image, ax=ax, label="samples")
@@ -343,29 +341,74 @@ def _save_visualizations(output_dir, tree, feature_names, pooled_cm, design_rows
     plt.close(fig)
 
 
+def _score_designs(task, engine, tree, designs, feature_names, class_edges,
+                   best_params, val_score, feature_set, train_designs,
+                   predictions_path=None, label="test"):
+    """Per-design metric rows (+ POOLED) for one design set."""
+    rows = []
+    pooled_cm = np.zeros((N_CLASSES, N_CLASSES), dtype=np.int64)
+    for design in designs:
+        X, delay_ns = _load_design(task, engine, design, feature_names)
+        y_true = np.digitize(delay_ns, class_edges).astype(np.int8)
+        y_pred = tree.predict(X).astype(np.int8)
+        metrics, cm = evaluate(y_true, y_pred)
+        pooled_cm += cm
+        rows.append(_metrics_row(
+            design, cm, best_params, val_score, feature_set, train_designs, class_edges
+        ))
+        if predictions_path is not None:
+            _write_predictions(
+                predictions_path, design, delay_ns, y_true, y_pred, tree.predict_proba(X),
+                tree.classes_,
+            )
+        print("  {} {}: n={} accuracy={:.4f} macro_f1={:.4f}".format(
+            label, design, metrics["n_samples"], metrics["accuracy"], metrics["macro_f1"]
+        ))
+        del X, delay_ns, y_true, y_pred
+    design_rows = list(rows)
+    # Summing confusion matrices pools the individual predictions without
+    # weighting designs equally; the resulting summary is sample-weighted.
+    rows.append(_metrics_row(
+        "POOLED", pooled_cm, best_params, val_score, feature_set,
+        train_designs, class_edges,
+    ))
+    pooled = _metrics_from_confusion(pooled_cm)
+    print("  {} POOLED: n={} accuracy={:.4f} macro_f1={:.4f}".format(
+        label, pooled["n_samples"], pooled["accuracy"], pooled["macro_f1"],
+    ))
+    return rows, design_rows, pooled_cm
+
+
 def run_task(folder_name, task, engine, feature_set, train_designs,
-             test_designs, result_dir):
-    """Fit, evaluate, and save all outputs for one delay-prediction task."""
+             val_designs, test_designs, result_dir):
+    """Fit, tune on validation, evaluate on test, and save one task's outputs."""
     feature_names = list(task.featsets[feature_set])
     output_dir = result_dir / folder_name
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    print("\n{}: loading {} training designs".format(task.title, len(train_designs)))
+    print("\n{}: loading {} training and {} validation designs".format(
+        task.title, len(train_designs), len(val_designs)))
     train = {
         design: _load_design(task, engine, design, feature_names)
         for design in train_designs
     }
+    val = {
+        design: _load_design(task, engine, design, feature_names)
+        for design in val_designs
+    }
     train_delays = np.concatenate([train[design][1] for design in train_designs])
     # Five equal-frequency bins are derived exclusively from the concatenated
-    # training-design delays and reused unchanged for CV, fit, and test.
+    # training-design delays and reused unchanged for tuning, fit, and test.
     class_edges = np.quantile(
         train_delays, np.linspace(0, 1, N_CLASSES + 1)[1:-1]
     )
     print("Training-derived class boundaries (ns):", class_edges.tolist())
 
-    best_params, cv_score = _tune_tree(train, class_edges)
-    print("Selected tree settings (design-grouped CV macro F1 {:.4f}): {}".format(
-        cv_score, best_params
+    best_params, val_score, tuning_rows = _tune_tree(train, val, class_edges)
+    del val
+    _write_metrics(output_dir / "tuning.csv", tuning_rows)
+    print("Selected tree settings (validation macro F1 {:.4f}): {}".format(
+        val_score, best_params
     ))
 
     # The bins use four internal cut points and produce class IDs 0 through 4.
@@ -379,73 +422,60 @@ def run_task(folder_name, task, engine, feature_set, train_designs,
     tree.fit(X_train, y_train)
     del X_train, y_train
 
+    print("{}: evaluating {} validation designs".format(task.title, len(val_designs)))
+    val_rows, _, _ = _score_designs(
+        task, engine, tree, val_designs, feature_names, class_edges, best_params,
+        val_score, feature_set, train_designs, label="val",
+    )
+    _write_metrics(output_dir / "val_metrics.csv", val_rows)
+
     predictions_path = output_dir / "pooled_predictions.csv"
     # Do not accidentally append this run's predictions to an older run.
     if predictions_path.exists():
         predictions_path.unlink()
-    metric_rows = []
-    design_metric_rows = []
-    pooled_cm = np.zeros((N_CLASSES, N_CLASSES), dtype=np.int64)
-
-    print("{}: evaluating {} held-out designs".format(task.title, len(test_designs)))
-    for design in test_designs:
-        X_test, delay_ns = _load_design(task, engine, design, feature_names)
-        y_true = np.digitize(delay_ns, class_edges).astype(np.int8)
-        y_pred = tree.predict(X_test).astype(np.int8)
-        probabilities = tree.predict_proba(X_test)
-        metrics, cm = evaluate(y_true, y_pred)
-        pooled_cm += cm
-        metric_row = _metrics_row(
-            design, cm, best_params, cv_score, feature_set, train_designs, class_edges
-        )
-        metric_rows.append(metric_row)
-        design_metric_rows.append(metric_row)
-        _write_predictions(
-            predictions_path, design, delay_ns, y_true, y_pred, probabilities,
-            tree.classes_,
-        )
-        print("  {}: n={} accuracy={:.4f} macro_f1={:.4f}".format(
-            design, metrics["n_samples"], metrics["accuracy"], metrics["macro_f1"]
-        ))
-        del X_test, delay_ns, y_true, y_pred, probabilities
-
-    # Summing confusion matrices pools the individual predictions without
-    # weighting designs equally; the resulting summary is sample-weighted.
-    metric_rows.append(_metrics_row(
-        "POOLED", pooled_cm, best_params, cv_score, feature_set,
-        train_designs, class_edges,
-    ))
+    print("{}: evaluating {} held-out test designs".format(task.title, len(test_designs)))
+    metric_rows, design_metric_rows, pooled_cm = _score_designs(
+        task, engine, tree, test_designs, feature_names, class_edges, best_params,
+        val_score, feature_set, train_designs, predictions_path=predictions_path,
+        label="test",
+    )
     _write_metrics(output_dir / "metrics.csv", metric_rows)
     _save_visualizations(output_dir, tree, feature_names, pooled_cm, design_metric_rows)
-    pooled_metrics = _metrics_from_confusion(pooled_cm)
-    print("  POOLED: n={} accuracy={:.4f} macro_f1={:.4f}".format(
-        pooled_metrics["n_samples"], pooled_metrics["accuracy"],
-        pooled_metrics["macro_f1"],
-    ))
 
 
-def main():
-    """Load the project extractors, obtain their split, and run both tasks."""
+def main(argv=None):
+    """Load the project extractors, take the split from paths.py, run both tasks."""
+    parser = argparse.ArgumentParser(description="Decision-tree delay classification")
+    parser.add_argument("--approach", help="split from paths.SPLITS (default paths.APPROACH / $STA_APPROACH)")
+    parser.add_argument("--task", choices=("net", "cell", "both"), default="both")
+    parser.add_argument("--out", help="results root (default results/decision_tree_approach<A>)")
+    args = parser.parse_args(argv)
+
     net_delay_file, cell_delay_file = paths.paths().dependency_paths()
     net_engine = _load_module("decision_tree_net_kmeans", net_delay_file)
     cell_module = _load_module("decision_tree_cell_kmeans", cell_delay_file)
 
-    train_designs = sorted(net_engine.train_data_keys)
-    test_designs = sorted(net_engine.test_data_keys)
-    # Fail clearly if the extractor's canonical split changes unexpectedly.
-    if len(train_designs) != 14 or len(test_designs) != 7:
-        raise ValueError("Expected the existing 14/7 split across 21 designs")
+    approach, train_designs, val_designs, test_designs = net_engine.get_split(args.approach)
+    print("approach {}: {} train, {} val, {} test designs".format(
+        approach, len(train_designs), len(val_designs), len(test_designs)))
 
-    result_dir = Path(paths.paths().dataset_files()[3])
+    result_dir = (Path(args.out) if args.out else
+                  Path(paths.paths().dataset_files()[3]) / "decision_tree_approach{}".format(approach))
     result_dir.mkdir(parents=True, exist_ok=True)
-    run_task(
-        "net_delay", net_engine.NetDelayTask(), net_engine, "full",
-        train_designs, test_designs, result_dir,
-    )
-    run_task(
-        "cell_delay", cell_module.CellDelayTask(), cell_module.km, "lut_sta_ctx",
-        train_designs, test_designs, result_dir,
-    )
+    if args.task in ("net", "both"):
+        run_task(
+            "net_delay", net_engine.NetDelayTask(), net_engine, "full",
+            train_designs, val_designs, test_designs, result_dir,
+        )
+    if args.task in ("cell", "both"):
+        run_task(
+            "cell_delay", cell_module.CellDelayTask(), cell_module.km, "lut_sta_ctx",
+            train_designs, val_designs, test_designs, result_dir,
+        )
+    (result_dir / "split.json").write_text(json.dumps(
+        {"approach": approach, "train": train_designs, "val": val_designs, "test": test_designs},
+        indent=1), encoding="utf-8")
+    print("results in {}".format(result_dir))
 
 
 if __name__ == "__main__":

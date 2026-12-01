@@ -29,10 +29,12 @@ Feature sets
   lut_sta_ctx    lut_sta_a1 + input pin cap, arcs per output pin, table means
 
 Classes: 5 equal-frequency bins of max(L_rise, L_fall).  Results go to
-results/k_means_Cell_delay/.
+results/k_means_Cell_delay_approach<A>/.  The train / validation / test
+designs come from paths.py (--approach), exactly as in the net-delay script.
 
-    ..\\TimingPredict\\.venv312\\Scripts\\python.exe k_means_Cell_delay.py            # full search
-    ..\\TimingPredict\\.venv312\\Scripts\\python.exe k_means_Cell_delay.py --quick    # 7 small designs
+    ../.venv312/Scripts/python.exe k_means_Cell_delay.py                  # paths.APPROACH split
+    ../.venv312/Scripts/python.exe k_means_Cell_delay.py --approach 2
+    ../.venv312/Scripts/python.exe k_means_Cell_delay.py --quick          # 7 small designs
 """
 import importlib.util
 import os

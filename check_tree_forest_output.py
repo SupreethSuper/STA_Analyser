@@ -16,14 +16,15 @@ code, but this process points their results and feature cache at a temporary
 folder that is deleted afterwards, so results/ and TimingPredict/cache are left
 alone.
 
-The run uses the 7 small --quick designs (5 train, 2 test) instead of all 21,
+The run uses the 7 small 'quick' designs of paths.SPLITS (4 train, 1 validation,
+2 test) instead of the full split,
 because the model type is fixed in the code and does not depend on the data. Any
 scores produced along the way are therefore not the project's real scores.
 
-Run with the TimingPredict environment, which has the DGL package needed to read
+Run with the project environment, which has the DGL package needed to read
 the graphs:
 
-    ..\\TimingPredict\\.venv312\\Scripts\\python.exe check_tree_forest_output.py
+    ../.venv312/Scripts/python.exe check_tree_forest_output.py
 
 Exit code 0 means every check passed, and 1 means at least one failed.
 """
@@ -185,10 +186,8 @@ def run_tree(task_key, folder, engines, out_root):
         task, engine, feature_set = net_engine.NetDelayTask(), net_engine, "full"
     else:
         task, engine, feature_set = cell_module.CellDelayTask(), cell_module.km, "lut_sta_ctx"
-    quietly(
-        dt.run_task, folder, task, engine, feature_set,
-        list(net_engine.QUICK_TRAIN), list(net_engine.QUICK_TEST), out_root,
-    )
+    _, train, val, test = net_engine.get_split("quick")
+    quietly(dt.run_task, folder, task, engine, feature_set, train, val, test, out_root)
 
 
 def run_forest(task_key, out_root):
@@ -401,7 +400,7 @@ def main():
         tree_root.mkdir()
         forest_root.mkdir()
 
-        header("Running both scripts on the 7 --quick designs")
+        header("Running both scripts on the 7 'quick' designs")
         tree_class, forest_class = dt.DecisionTreeClassifier, rf.RandomForestClassifier
         logs = {}
         for task_key, folder in TASKS:
