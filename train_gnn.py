@@ -39,12 +39,14 @@ import sys
 import time
 from pathlib import Path
 
+import paths
+paths.ensure_venv('dgl')        # `python train_gnn.py` with the system Python -> re-run in ../.venv312
+
 import numpy as np
 import torch
 import torch.nn.functional as F
 from sklearn.metrics import r2_score
 
-import paths
 import tee
 from data_graph import load_split
 from device import DEV, sync
@@ -262,7 +264,7 @@ def train(model, stores, args, out):
 def main(argv=None):
     args = get_parser().parse_args(argv)
     approach = paths.active_approach(args.approach)
-    out = Path(args.out) if args.out else paths.RESULTS_DIR / 'gnn_approach{}'.format(approach)
+    out = Path(args.out) if args.out else paths.gnn_results_dir(approach)
     out.mkdir(parents=True, exist_ok=True)
     random.seed(args.seed)
     torch.manual_seed(args.seed)

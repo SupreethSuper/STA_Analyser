@@ -10,7 +10,7 @@ Models (each runs in its own process, with this interpreter):
   kmeans_cell  k_means_Cell_delay.py  --max-iter N
   dt           decision_tree.py       (no epochs: always a full fit)
   rf           random_forest_baseline.py (no epochs: --rf-seeds / --rf-trees)
-  odhd         slack_hd.py            (one-class hyperdimensional; no epochs)
+  odhd         slack_hd.py            (multi-class hyperdimensional; fixed epochs)
 
 Everything goes to results/pipeline_approach<A>[_ep<N>]/<model>/ (paths.RESULTS_DIR),
 plus pipeline_summary.json / .csv with the headline validation and test

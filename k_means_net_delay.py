@@ -94,7 +94,11 @@ def get_split(approach=None, quick=False):
             log('[split] approach {} {}: no graph/cache for {}, skipped'.format(a, name, ', '.join(miss)))
         ds = sorted(d for d in ds if d not in miss)
         if not ds:
-            raise FileNotFoundError('approach {}: empty {} split (build graphs with make_dataset.py)'.format(a, name))
+            raise FileNotFoundError(
+                'approach {}: no {} design has a graph yet ({}). The GPU blocks need hardening first '
+                '(harden_all.sh / run_all_linux.sh on Linux, then make_dataset.py --all). Until then use '
+                '--approach bench (21 benchmarks) or --quick.'.format(
+                    a, name, ', '.join(miss[:3]) + (', ...' if len(miss) > 3 else '')))
         out.append(ds)
     return (a, *out)
 

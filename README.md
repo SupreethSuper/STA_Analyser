@@ -11,7 +11,7 @@ plus blocks of five open-source GPUs, all on the SkyWater 130 nm PDK (`sky130_fd
 | K-means + per-cluster heads | `k_means_net_delay.py`, `k_means_Cell_delay.py` | net / cell delay (R², 5-class F1) |
 | Decision tree | `decision_tree.py` | 5 delay classes (macro F1) |
 | Random forest | `random_forest_baseline.py` | 5 delay classes (macro F1, mean ± std over seeds) |
-| ODHD (one-class hyperdimensional outlier detection) | `slack_hd.py` | 5 delay classes from similarity to a "normal" prototype; similarity < R1 = violation |
+| Multi-class HD (hyperdimensional: RFF encoder, trained class hypervectors; pipeline key `odhd`) | `slack_hd.py` | 5 delay classes = most similar class hypervector; predicted class ≠ C1 = violation |
 
 ## Project layout
 
@@ -162,7 +162,7 @@ python compare_approaches.py --verdict-only --apply   # (or) write the winner to
 - k-means net and cell R²
 - tree net and cell macro F1
 - forest net and cell macro F1
-- ODHD net and cell macro F1
+- HD (`odhd`) net and cell macro F1
 
 The approach with the most votes wins. A tie goes to the GNN arrival-time R². The results go to
 `results/approach_comparison/comparison.csv` and `verdict.json`.
@@ -196,6 +196,8 @@ Each result folder contains:
 - K-means: `summary.json`, `variants.csv`, `per_design.csv` and plots
 - Tree and forest: per task (`net_delay/`, `cell_delay/`), `metrics.csv` (test designs + POOLED),
   `val_metrics.csv` (validation designs), tuning tables and plots
+- HD: the same per-task layout, plus `violation_accuracy` / `violation_f1` columns, `tuning.csv`,
+  `pooled_predictions.csv` (cosine similarity to every class) and `metadata.json`
 
 ## Notes
 - `TimingPredict/sky130_data/` and `netlists/` hold the same 21 designs, so they are counted once.
