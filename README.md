@@ -1,208 +1,209 @@
-# STA_analyser
-The main aim of the project is to create STA analyser software, for general purpose application, but software should be optimised for GPU STA analysis
+# STA_workspace: what changed in the final push
 
-Five models predict sky130 timing (net delay, cell delay, arrival time) from gate-level
-timing graphs. Each one trains, validates and tests on whole designs: 21 OpenLane benchmarks
-plus blocks of five open-source GPUs, all on the SkyWater 130 nm PDK (`sky130_fd_sc_hd`).
+| | |
+|---|---|
+| Repo | `STA_Analyser/` (`origin/main`) |
+| Commits | `edebd44` → `704cd5c` ("final push", 2026-12-04) |
+| Size | 7 files, +467 / −188 lines (1 new file, no deletions) |
+| Full diff | `cd STA_Analyser && git diff edebd44 704cd5c` |
 
-| model | script | predicts |
+`changes.md` in this folder is the same diff copied out of a terminal pager, so several blocks
+appear two or more times. Use the `git diff` command above if you need the exact patch.
+
+---
+
+## Summary
+
+1. **The project is finalized on the `bench` split.** `paths.APPROACH` is now `"bench"` (the 21
+   sky130 benchmarks: 12 train / 2 val / 7 test). Only `TimingPredict/` and `netlists/` are required
+   next to `STA_Analyser/`. The five GPU repos are now optional and unused.
+2. **`slack_hd.py` was rewritten.** The one-class ODHD model is gone. In its place is a
+   **multi-class HD** classifier: a random-Fourier-feature (RFF) encoder plus one class hypervector
+   per delay class, trained with Adam. Pooled test macro F1 on `bench` went from **72 / 58** to
+   **81.7 / 85.2** (net / cell).
+3. **New script `gnn_runaway.py`.** It evaluates a saved TimingGCN checkpoint (`best.pth` or
+   `last.pth`) on train / val / test without training. It is safe to run while `train_gnn.py` is
+   still training.
+4. **`paths.py` gained shared helpers:** `gnn_results_dir()`, `gnn_checkpoint()`, `ensure_venv()`,
+   plus the constants `GNN_TRAIN_SCRIPT` and `GNN_RUNAWAY_SCRIPT`.
+5. **Small changes:** `train_gnn.py` uses the new helpers, `k_means_net_delay.py` has a clearer
+   error message, the `run_pipeline.py` docstring was updated, and `STA_Analyser/README.md` has
+   three wording edits.
+
+---
+
+## Breaking and behaviour changes: read these first
+
+| What changed | Effect | What to do |
 |---|---|---|
-| GNN (TimingGCN, DAC 2022) | `train_gnn.py` (+ `model.py`, `data_graph.py`) | net delay, cell delay, arrival time (R²) |
-| K-means + per-cluster heads | `k_means_net_delay.py`, `k_means_Cell_delay.py` | net / cell delay (R², 5-class F1) |
-| Decision tree | `decision_tree.py` | 5 delay classes (macro F1) |
-| Random forest | `random_forest_baseline.py` | 5 delay classes (macro F1, mean ± std over seeds) |
-| Multi-class HD (hyperdimensional: RFF encoder, trained class hypervectors; pipeline key `odhd`) | `slack_hd.py` | 5 delay classes = most similar class hypervector; predicted class ≠ C1 = violation |
+| `APPROACH` changed from `"1"` to `"bench"` in `paths.py` | Every model and `run_pipeline.py` now uses the benchmark-only split unless you pass `--approach` or set `$STA_APPROACH`. | **Do not run `compare_approaches.py --apply`** and do not run the `compare` stage of `run_all_linux.sh` (it calls `compare_approaches.py --apply`). Both overwrite the `APPROACH` line. |
+| Only `netlists/` and `TimingPredict/` are required siblings | `import paths` no longer stops when a GPU repo is missing. `python paths.py` lists the GPU repos as `present` / `absent (optional, unused)`. | Nothing. Approaches `"1"` and `"2"` still exist, but they need the hardened GPU blocks. |
+| HD violation rule | It used to be "similarity to the C1 prototype < R1". It is now "**predicted class ≠ C1**". | Recompute any violation numbers you got from the old model. |
+| HD output schema (`results/slack_hd_approach<A>/{net_delay,cell_delay}/`) | `metrics.csv`: the `R1`..`R4` columns are gone. `metadata.json`: `R` / `R_meaning` are gone; new keys are `extras`, `mi_weights`, `final_training`, `tuning_training`, `similarity_scale` and `prediction`. `pooled_predictions.csv`: new columns `sim_C1`..`sim_C5`, and `similarity` now means the similarity to the *predicted* class. `tuning.csv`: the columns are now `gamma, mi, dim, epochs, lr, cosine, val_macro_f1, val_violation_accuracy, seconds`. `similarity_by_class.png` now plots the C1 margin, with the threshold at 0. | Scripts that read the old columns must be updated. Results from old slack_hd runs can't be compared with new ones. |
+| Names kept on purpose | The pipeline key is still `odhd` (`run_pipeline.py`, `compare_approaches.py`), and the results folder is still `slack_hd_approach<A>`, even though the model is no longer ODHD. | Don't rename them without updating `run_pipeline.py`'s `MODELS` / `EXPECTED`. |
+| Automatic venv switch | `train_gnn.py` and `gnn_runaway.py` call `paths.ensure_venv('dgl')` at import time. If DGL is missing, they re-run the same command with `../.venv312` (Windows) or `../.venv312_linux` (Linux) and exit with its return code. | `python train_gnn.py` now works from the system Python. If no venv exists, you get a clear error instead of an `ImportError`. |
 
-## Project layout
+---
 
-This repo sits as a **sibling folder** next to the folders below. The parent folder's name and
-location do not matter, but the sibling names must match **exactly**. Names are case-sensitive on
-Linux and macOS.
+## File by file
+
+### `slack_hd.py`: ODHD replaced by multi-class HD (+247 / −165)
+
+**Why.** The new docstring gives two reasons the one-class model reached only 72% / 58% macro F1:
+- a single similarity to C1 cannot separate five classes;
+- the ID × LEVEL encoding gave every feature the same weight.
+
+**Old vs new**
+
+| Step | Old: ODHD (one-class) | New: multi-class HD |
+|---|---|---|
+| Prepare | Each feature quantised into L levels at training quantiles | Task-specific extra features (`EXTRAS`) are appended. A `QuantileTransformer` maps each feature to a standard normal (fitted on training rows, clipped to ±5). Optionally each feature is scaled by mutual information with the class (MI / max MI). |
+| Encode | Bipolar ID × LEVEL hypervectors, `sign(sum_f ID_f * LEVEL_f[q_f])` | Random Fourier features: `H = cos(X W + b)`, W ~ N(0, γ²), b ~ U(0, 2π), L2-normalised |
+| Learn | One prototype = sign of the bundled C1 (or C1+C2) encodings | Five class hypervectors, initialised by bundling each class, then refined by Adam on the cross-entropy of `scale · cosine(H, P_k)`. The scale is learned too. |
+| Predict | Thresholds R1 > R2 > R3 > R4 on the similarity give C1..C5 | `argmax_k cosine(H, P_k)` |
+| Violation | similarity < R1 | predicted class ≠ C1 |
+| Tuning grid | 18 candidates: D ∈ {2000, 5000, 10000} × L ∈ {16, 32, 64} × normal ∈ {C1, C1+C2} | 6 per task: γ (3 values, see `GAMMAS`) × MI on/off. Each is trained at D=4000 for 8 epochs, lr 1e-3. |
+| Final fit | The selected config on up to 40k rows per design | The selected config refitted at D=10000 for 20 epochs, lr 2e-3 with a cosine schedule, on up to 40k rows per design |
+| `--quick` | 2 fixed candidates | 2 candidates, D=2000, 3 epochs |
+
+The selection rule is unchanged: the best mean per-design macro F1 on the validation designs.
+
+`EXTRAS` (each one is skipped if its inputs are not in the feature set):
+- net: `man*net_cap`, `hpwl*net_cap`, `man*sink_cap` (Elmore-like R × load products)
+- cell: `max_d_L`, `max_t_L`, `max_d_E` (the label is max(rise, fall))
+
+`GAMMAS`: net (1.0, 1.6, 2.4), cell (0.4, 0.64, 0.96).
+
+**Code-level changes**
+
+- Removed: `HDEncoder`, `ODHD`, `NORMAL_SETS`, `FULL_GRID`, `QUICK_GRID`, `ODHD.score()`,
+  `ODHD.bins()`.
+- Added: `Prep`, `RFFEncoder`, `MultiClassHD` (`fit`, `similarity` → (n, 5) array, static
+  `predict`, `params`), `EXTRAS`, `GAMMAS`, `TUNE_TRAIN` / `FINAL_TRAIN` / `QUICK_TRAIN`,
+  `full_grid(task_key)`, `quick_grid(task_key)`, and the constants `BATCH = 2048`,
+  `MI_ROWS = 60000`, `CLIP = 5.0`.
+- Changed: `CHUNK` went from 2048 to 8192. New imports: `math`, `torch`,
+  `sklearn.feature_selection.mutual_info_classif`, `sklearn.preprocessing.QuantileTransformer`
+  (all already in the venv pins).
+- Signature changes:
+  - `tune(train, val, edges, grid, feature_names, log)` → `tune(train, val, edges, grid, train_cfg, task_key, names, log)`
+  - `run_task(..., grid, seed, log)` → `run_task(..., quick=False, seed, log)`; the grid is now built inside
+  - `_plots(out, pooled, val_rows, test_rows, sim, y, R)` → `_plots(out, pooled, val_rows, test_rows, margin, y)`
+  - `_row` now reads `model.params` instead of `model.cfg`
+- The training log now prints per-epoch loss / train accuracy and the validation violation
+  accuracy for every candidate.
+
+**Results on `bench`** (POOLED row of `results/slack_hd_approachbench/<task>/metrics.csv`, 7 test designs)
+
+| Task | Selected | Accuracy | Macro F1 | Violation accuracy | Violation F1 |
+|---|---|---|---|---|---|
+| net delay | γ = 1.0, MI on | 0.816 | 0.817 | 0.950 | 0.968 |
+| cell delay | γ = 0.64, MI on | 0.855 | 0.852 | 0.963 | 0.976 |
+
+### `gnn_runaway.py`: new (137 lines)
+
+Tests a saved TimingGCN checkpoint without training any further.
 
 ```
-<any-parent-folder>/                (STA_workspace)
-├── STA_Analyser/                   <- this repo; every path lives in paths.py
-├── TimingPredict/                  <- GNN repo; graphs are written to TimingPredict/data/8_rat/
-├── netlists/                       <- the 21 benchmarks + techlib (sky130 .lib, merged LEF)
-├── tiny-gpu-for-test-openlane/     <- GPU: tiny-gpu
-├── VeriGPU/                        <- GPU: VeriGPU
-├── miaow/                          <- GPU: MIAOW (AMD Southern Islands compute unit)
-├── Titan-X5B-GPU/                  <- GPU: Titan-X5B
-├── NyuziProcessor/                 <- GPU: Nyuzi
-├── run_all_linux.sh                <- Linux: the whole pipeline in one command (see below)
-├── harden_all.sh                   <- Linux script: GPU RTL -> routed netlist/DEF/SPEF/SDF
-├── hardened/                       <- (generated) one folder per hardened GPU block
-├── .venv312/                       <- (generated) Python 3.12 environment, Windows
-└── .venv312_linux/                 <- (generated) the same on Linux, so both can share one folder
+../.venv312/Scripts/python.exe gnn_runaway.py                  # checkpoints/best.pth of paths.APPROACH
+../.venv312/Scripts/python.exe gnn_runaway.py --which last     # the latest epoch instead
+../.venv312/Scripts/python.exe gnn_runaway.py --ckpt some/other.pth
 ```
 
-**Every directory, design list and split is defined in [`paths.py`](./paths.py)**, and every
-script imports it. Paths are computed from the file's own location, not the working directory.
-Importing `paths` checks that all 7 sibling folders exist and stops with a clear message if one is
-missing. To move something, change `paths.py` only.
+| Flag | Default | Meaning |
+|---|---|---|
+| `--approach` | `paths.APPROACH` / `$STA_APPROACH` | split to evaluate |
+| `--which` | `best` | `best` (lowest val propagated-AT loss) or `last` |
+| `--ckpt` | – | explicit checkpoint file; overrides `--which` |
+| `--out` | `paths.gnn_results_dir()` | results folder |
+| `--resident` | all | keep at most N graphs in RAM; the rest reload from disk |
+
+Outputs, in `results/gnn_approach<A>/`:
+- `runaway_per_design.csv`: R² and MSE per design and split
+- `runaway_summary.json`: checkpoint, its save time and epoch, training progress from
+  `history.csv`, and mean train / val / test R²
+- `runaway_loss_curves.png`: train vs validation loss so far
+- `runaway_stdout.log`
+
+Safe to run during training:
+- It reads the checkpoint file into memory in one go before deserialising.
+- If the file is half-written, it retries up to 5 times, 3 s apart.
+- Every output has the `runaway_` prefix, so it never overwrites `train_gnn.py`'s `stdout.log`,
+  `history.csv`, `summary.json` or `per_design.csv`.
+
+**Dependency to watch:** it imports `train_gnn` and reuses `per_design`, `mean_by_split`,
+`write_csv`, `plot_history` and `log`. If you rename or change the signature of any of these in
+`train_gnn.py`, this script breaks.
+
+### `paths.py` (+69 / −17)
+
+- **Docstring** now describes the final arrangement: TimingPredict + netlists only, GPU folders
+  optional.
+- **Siblings.** `_REQUIRED_SIBLINGS` now holds only `netlists` and `TimingPredict`. A new
+  `_OPTIONAL_SIBLINGS` holds the five GPU repos. The missing-folder message no longer lists the GPU
+  repos. `python paths.py` prints "All required sibling folders found." and then the
+  present/absent state of each optional repo.
+- **New constants**
+  - `GNN_TRAIN_SCRIPT`: `STA_Analyser/train_gnn.py`
+  - `GNN_RUNAWAY_SCRIPT`: `STA_Analyser/gnn_runaway.py`
+- **New functions**
+  - `gnn_results_dir(approach=None)`: `results/gnn_approach<A>/`
+  - `gnn_checkpoint(approach=None, which="best")`: `results/gnn_approach<A>/checkpoints/<which>.pth`
+  - `ensure_venv(module="dgl")`: re-runs the calling script under `VENV_PYTHON` if `module` is not
+    importable (see the table above)
+- **`APPROACH = "bench"`**, with a comment block that lists the modes (`bench` final, `quick`
+  smoke tests, `1` / `2` need hardened GPU blocks) and warns not to let
+  `compare_approaches.py --apply` overwrite it.
+
+### `train_gnn.py` (+4 / −2)
+
+- `import paths` and `paths.ensure_venv('dgl')` now run before the numpy / torch / DGL imports.
+- The default output folder now comes from `paths.gnn_results_dir(approach)` instead of a
+  hand-built path. The resulting folder is the same.
+
+### `k_means_net_delay.py` (+5 / −1)
+
+When a split has no graphs, `get_split()` now raises a `FileNotFoundError` that names up to three
+missing designs. It explains that the GPU blocks must be hardened first (`harden_all.sh` /
+`run_all_linux.sh`, then `make_dataset.py --all`) and suggests `--approach bench` or `--quick`.
+
+### `run_pipeline.py` (+1 / −1, docstring only)
+
+The `odhd` line now says "multi-class hyperdimensional; fixed epochs" instead of "one-class
+hyperdimensional; no epochs".
+
+### `STA_Analyser/README.md` (+4 / −2)
+
+- The model table row now describes multi-class HD (pipeline key `odhd`).
+- The compare votes now say "HD (`odhd`) net and cell macro F1".
+- The HD output folder contents are now documented.
+
+---
+
+## Running the final setup
+
+From inside `STA_Analyser/`. On Windows the interpreter is `../.venv312/Scripts/python.exe`; on
+Linux it is `../.venv312_linux/bin/python`. No `--approach` is needed, because `bench` is the
+default.
 
 ```
-python paths.py                    # check the layout, print every path and the active approach
-python paths.py --split 2          # the train / val / test designs of one approach
-python paths.py --get GRAPH_DIR    # one path (used by harden_all.sh)
-python paths.py --blocks miaow     # the hardened block names of one GPU
+python paths.py                                        # check the layout and print the active approach (bench)
+../.venv312/Scripts/python.exe slack_hd.py             # multi-class HD, both tasks -> results/slack_hd_approachbench/
+../.venv312/Scripts/python.exe slack_hd.py --quick     # smoke test: 7 small designs, 2 candidates
+../.venv312/Scripts/python.exe train_gnn.py --epochs 3 --eval-every 1
+../.venv312/Scripts/python.exe gnn_runaway.py          # evaluate best.pth (can run while training)
+../.venv312/Scripts/python.exe run_pipeline.py --epochs 3   # all five models + output check
 ```
 
-**Do not commit netlist data** (`.def`/`.sdf`/`.spef`/`.lib`/etc.) into this repo. It belongs
-only in `netlists/` (and `hardened/`) and the team's Drive link.
+---
 
-## Splits
+## Known gaps (not fixed in this push)
 
-Whole designs are split, never individual nets. Each GPU contributes the blocks listed in
-`paths.GPU_BLOCKS`: 1 for tiny-gpu, 6 for VeriGPU, 7 for miaow, 4 for Titan and 9 for Nyuzi.
-
-| | train | validate | test |
-|---|---|---|---|
-| **Approach 1** | 21 benchmarks + tiny-gpu + VeriGPU | miaow | Titan + Nyuzi |
-| **Approach 2** | 21 benchmarks + Titan + Nyuzi | tiny-gpu + VeriGPU | miaow |
-| `bench` (works before hardening) | 12 benchmarks | usb_cdc_core, wbqspiflash | the 7 original test benchmarks |
-| `quick` (smoke tests) | 4 small benchmarks | wbqspiflash | spm, xtea |
-
-The validation designs pick every hyperparameter:
-- the k-means variant and head
-- the tree and forest settings
-- the GNN's best epoch, through early stopping on validation arrival-time MSE
-
-The test designs are only scored. The active approach is `APPROACH` in `paths.py`, which
-`--approach` or `$STA_APPROACH` overrides. A design without a graph is skipped with a warning;
-an empty validation or test set is an error.
-
-## Setup
-
-```
-cd <parent-folder>
-uv venv .venv312 --python 3.12
-uv pip install --python .venv312 torch==2.3.0 --index-url https://download.pytorch.org/whl/cpu
-uv pip install --python .venv312 dgl==2.2.1 torchdata==0.7.1 PyYAML pydantic numpy==1.26.4 pandas==2.2.3 scipy==1.14.1 scikit-learn==1.5.2 matplotlib==3.9.2 seaborn networkx psutil tqdm joblib
-```
-
-These are the same pins as `SlackHD_requirements.txt`. DGL 2.2 needs Python ≤ 3.12 and torch 2.3.
-The GNN runs on the CPU unless `TIMINGPREDICT_DEVICE=cuda` is set and a supported GPU exists.
-All commands below are run from inside `STA_Analyser/`. On Windows the interpreter is
-`../.venv312/Scripts/python.exe`; on Linux it is `../.venv312_linux/bin/python`.
-`run_all_linux.sh` creates the Linux environment itself.
-
-## Everything on Linux in one command
-
-Copy the whole parent folder to the Linux machine and run:
-```
-bash run_all_linux.sh              # setup -> harden -> graphs -> compare -> 3-epoch readiness run
-bash run_all_linux.sh --from graphs     # resume at a stage (setup harden graphs compare ready)
-bash run_all_linux.sh --only harden     # or run one stage
-```
-- LibreLane is used from PATH, or from its nix-shell (the repo is cloned once), or as
-  pip + Docker. If none of these is available, the script says what to install.
-- uv is installed for the current user if it's missing.
-- Finished blocks, up-to-date graphs and a working environment are reused, so re-running is cheap.
-- Output is also written to `run_all_linux.log`.
-- Afterwards, copy the folder back to Windows: the Windows `.venv312/` is left untouched.
-
-The sections below are the same steps done by hand.
-
-## Pipeline
-
-### 1. Benchmark graphs (any OS)
-```
-python make_dataset.py --benchmarks      # netlists/<d>/ -> TimingPredict/data/8_rat/<d>.graph.bin
-```
-Up-to-date graphs are skipped (`--force` rebuilds them). Every build is logged to
-`TimingPredict/data/8_rat/build_log.jsonl`.
-
-### 2. Harden the GPU blocks (Linux, once)
-OpenROAD and OpenSTA have no Windows build. Copy the whole parent folder to a Linux machine and run:
-```
-bash harden_all.sh --list            # the 27 blocks
-bash harden_all.sh -j 4              # all of them, 4 in parallel (a block takes ~10 min to a few hours; budget ~8 GB RAM per job)
-bash harden_all.sh --gpu miaow       # or one GPU; --only a,b for chosen blocks; --resume to continue
-```
-Requirements:
-- python3 and perl
-- LibreLane (the OpenLane 2 successor) in one of these forms:
-  - the Nix shell (`nix-shell --pure ~/librelane/shell.nix`, then run the script inside it)
-  - `pip install librelane` plus the tools on PATH
-  - `pip install librelane` plus Docker; `--dockerized` is used automatically when `openroad` isn't on PATH
-- sv2v, which the script downloads into `hardened/_tools/` if it is missing
-
-LibreLane fetches the sky130A PDK itself.
-
-For each block the script does four things:
-1. `openlane/prep_block.py` copies the RTL into `hardened/_build/<block>/`, so the GPU repos are
-   never modified. It expands miaow's `.vp` files, fixes tiny-gpu's trailing commas, runs sv2v,
-   and writes `config.json`. The RTL recipes are in `openlane/blocks.py`.
-2. LibreLane runs to routed, extracted, post-PnR STA. Signoff DRC, LVS and XOR are off, because
-   they are not needed for timing data.
-3. `openlane/collect_block.py` renames the outputs to the `netlists/<d>/` convention
-   (`<d>.synthesis_preroute.v`, `20-<d>.def`, `20-<d>.spef`, `<d>.cts_1.sdc`). It then writes the
-   dataset-style `<d>.at.sdf` with OpenSTA (ff_n40C_1v95 as `-min`, ss_100C_1v60 as `-max`). If
-   OpenSTA isn't available, it falls back to LibreLane's ff/ss corner SDFs.
-4. If the flow fails, the script retries once with a bigger die. The retry die is sized from the
-   failed run's synthesized netlist, so it fits both the cell area (at 60% of the original
-   utilisation) and the IO pin count. Wide-port blocks such as the Nyuzi lanes and miaow's
-   2048-bit VGPR buses can otherwise fail pin placement. A block that still fails is reported and
-   skipped, and `harden_summary.csv` shows which GPUs still have blocks.
-
-At the end the script writes `hardened/harden_summary.csv`, with each block's status, cell count,
-WNS/TNS and runtime. It also packs the results into `hardened_results.tar.gz`. Copy that file back
-and extract it into the parent folder.
-
-### 3. GPU graphs, then choose the approach
-```
-python make_dataset.py --all                    # adds hardened/<block>/ graphs (benchmarks are skipped as up to date)
-python compare_approaches.py                    # every model on approach 1 and 2
-python compare_approaches.py --verdict-only --apply   # (or) write the winner to APPROACH in paths.py
-```
-`compare_approaches.py` runs the classical models in full and the GNN for `--gnn-epochs`
-(default 200, validated every 10). It casts one vote per test metric:
-- GNN arrival-time and net-delay R²
-- k-means net and cell R²
-- tree net and cell macro F1
-- forest net and cell macro F1
-- HD (`odhd`) net and cell macro F1
-
-The approach with the most votes wins. A tie goes to the GNN arrival-time R². The results go to
-`results/approach_comparison/comparison.csv` and `verdict.json`.
-
-### 4. Readiness run (2–5 epochs) on the chosen approach
-```
-python run_pipeline.py --epochs 3
-```
-This runs all five models: the GNN for 3 epochs, validated every epoch; k-means capped at 3
-iterations; the tree and forest in full. It then checks that every expected output file exists and
-prints val/test metrics. Output goes to `results/pipeline_approach<A>_ep3/`, plus
-`pipeline_summary.json` / `.csv`. Use `--gnn-resident N` to keep at most N graphs per split in RAM.
-For the long run afterwards:
-```
-python train_gnn.py --epochs 100000 --eval-every 20 --patience 50    # stop after 50 evaluations (1000 epochs) without a better val loss; best.pth is the best epoch
-```
-
-### Individual scripts
-```
-python train_gnn.py --approach 1 --epochs 3 --eval-every 1     # results/gnn_approach1/
-python k_means_net_delay.py --approach 1 [--max-iter N]        # results/k_means_net_delay_approach1/
-python k_means_Cell_delay.py --approach 1                      # results/k_means_Cell_delay_approach1/
-python decision_tree.py --approach 1                           # results/decision_tree_approach1/
-python random_forest_baseline.py --approach 1                  # results/random_forest_baseline_approach1/
-python slack_hd.py --approach 1                                # results/slack_hd_approach1/
-python check_tree_forest_output.py                             # proves the tree/forest are classifiers (quick split)
-```
-Each result folder contains:
-- GNN: `history.csv`, `per_design.csv`, `summary.json` (`best_epoch`; R² in both argument
-  orders), `loss_curves.png`, `checkpoints/best.pth` and `last.pth`
-- K-means: `summary.json`, `variants.csv`, `per_design.csv` and plots
-- Tree and forest: per task (`net_delay/`, `cell_delay/`), `metrics.csv` (test designs + POOLED),
-  `val_metrics.csv` (validation designs), tuning tables and plots
-- HD: the same per-task layout, plus `violation_accuracy` / `violation_f1` columns, `tuning.csv`,
-  `pooled_predictions.csv` (cosine similarity to every class) and `metadata.json`
-
-## Notes
-- `TimingPredict/sky130_data/` and `netlists/` hold the same 21 designs, so they are counted once.
-- The graph builder (`build_graph.py`, `liberty_lut.py`, `sta_ref.py`, `make_dataset.py`) reads
-  netlist, DEF, LEF, SDF and the liberty LUTs. Labels are cone-relative arrival times from
-  `sta_ref.py`, and slews are not used.
-- R² is reported as `r2_score(truth, pred)`. The `_paper` columns repeat the original repo's
-  `r2_score(pred, truth)` order, for comparison with the DAC 2022 numbers.
+`STA_Analyser/README.md` was only partly updated. It still:
+- says importing `paths` checks that "all 7 sibling folders" exist (only 2 are required now);
+- opens with "plus blocks of five open-source GPUs" and describes Approaches 1 / 2 as the main
+  flow;
+- tells you to run `compare_approaches.py --verdict-only --apply` and `bash run_all_linux.sh`
+  (whose `compare` stage applies), which conflicts with the warning in `paths.py`;
+- uses `--approach 1` in its "Individual scripts" examples;
+- does not mention `gnn_runaway.py`.
