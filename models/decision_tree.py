@@ -10,8 +10,8 @@ under results/decision_tree_approach<A>/net_delay and .../cell_delay:
 metrics.csv (test designs + POOLED), val_metrics.csv (validation designs +
 POOLED), tuning.csv, pooled_predictions.csv and the plots.
 
-    ../.venv312/Scripts/python.exe decision_tree.py                 # paths.APPROACH
-    ../.venv312/Scripts/python.exe decision_tree.py --approach 2
+    ../.venv312/Scripts/python.exe -m models.decision_tree
+    ../.venv312/Scripts/python.exe -m models.decision_tree --approach 2
 """
 
 import argparse
@@ -19,6 +19,7 @@ import csv
 import importlib.util
 import json
 import sys
+import time
 import zlib
 from pathlib import Path
 
@@ -26,6 +27,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+import psutil
 from sklearn.metrics import confusion_matrix
 from sklearn.tree import DecisionTreeClassifier, plot_tree
 
@@ -41,6 +43,7 @@ CLASS_LABELS = ["C1", "C2", "C3", "C4", "C5"]
 # training fit or the held-out evaluation, which use every sample.
 TUNE_SAMPLE_CAP = 40000
 SEED = 42
+PROCESS = psutil.Process()
 
 # Include the template's parameters as a candidate and compare alternatives
 # using only the validation designs, never the held-out test designs.
@@ -183,6 +186,11 @@ def _metrics_from_confusion(cm):
     }
 
 
+def _rss_mb():
+    """Return the current process resident set size in MiB."""
+    return PROCESS.memory_info().rss / (1024 ** 2)
+
+
 def evaluate(y_true, y_pred):
     """Return classification metrics and the fixed five-class confusion matrix.
 
@@ -194,7 +202,8 @@ def evaluate(y_true, y_pred):
 
 
 def _metrics_row(design, cm, params, val_score, feature_set, train_designs,
-                 class_edges):
+                 class_edges, fit_seconds, predict_seconds,
+                 rss_before_fit_mb, rss_after_fit_mb, rss_after_inference_mb):
     """Flatten aggregate and per-class scores into one CSV-compatible row."""
     result = _metrics_from_confusion(cm)
     row = {
@@ -205,6 +214,11 @@ def _metrics_row(design, cm, params, val_score, feature_set, train_designs,
         "weighted_f1": result["weighted_f1"],
         "feature_set": feature_set,
         "val_macro_f1": val_score,
+        "training_seconds": fit_seconds,
+        "inference_seconds": predict_seconds,
+        "rss_before_fit_mb": rss_before_fit_mb,
+        "rss_after_fit_mb": rss_after_fit_mb,
+        "rss_after_inference_mb": rss_after_inference_mb,
         "tree_params": json.dumps(params, sort_keys=True),
         "training_designs": ";".join(train_designs),
     }
@@ -343,22 +357,32 @@ def _save_visualizations(output_dir, tree, feature_names, pooled_cm, design_rows
 
 def _score_designs(task, engine, tree, designs, feature_names, class_edges,
                    best_params, val_score, feature_set, train_designs,
+                   fit_seconds, rss_before_fit_mb, rss_after_fit_mb,
                    predictions_path=None, label="test"):
     """Per-design metric rows (+ POOLED) for one design set."""
     rows = []
     pooled_cm = np.zeros((N_CLASSES, N_CLASSES), dtype=np.int64)
+    total_predict_seconds = 0.0
+    rss_after_inference_mb = rss_after_fit_mb
     for design in designs:
         X, delay_ns = _load_design(task, engine, design, feature_names)
         y_true = np.digitize(delay_ns, class_edges).astype(np.int8)
+        predict_started = time.perf_counter()
         y_pred = tree.predict(X).astype(np.int8)
+        probabilities = tree.predict_proba(X) if predictions_path is not None else None
+        predict_seconds = time.perf_counter() - predict_started
+        total_predict_seconds += predict_seconds
+        rss_after_inference_mb = _rss_mb()
         metrics, cm = evaluate(y_true, y_pred)
         pooled_cm += cm
         rows.append(_metrics_row(
-            design, cm, best_params, val_score, feature_set, train_designs, class_edges
+            design, cm, best_params, val_score, feature_set, train_designs,
+            class_edges, fit_seconds, predict_seconds, rss_before_fit_mb,
+            rss_after_fit_mb, rss_after_inference_mb,
         ))
         if predictions_path is not None:
             _write_predictions(
-                predictions_path, design, delay_ns, y_true, y_pred, tree.predict_proba(X),
+                predictions_path, design, delay_ns, y_true, y_pred, probabilities,
                 tree.classes_,
             )
         print("  {} {}: n={} accuracy={:.4f} macro_f1={:.4f}".format(
@@ -369,8 +393,9 @@ def _score_designs(task, engine, tree, designs, feature_names, class_edges,
     # Summing confusion matrices pools the individual predictions without
     # weighting designs equally; the resulting summary is sample-weighted.
     rows.append(_metrics_row(
-        "POOLED", pooled_cm, best_params, val_score, feature_set,
-        train_designs, class_edges,
+        "POOLED", pooled_cm, best_params, val_score, feature_set, train_designs,
+        class_edges, fit_seconds, total_predict_seconds, rss_before_fit_mb,
+        rss_after_fit_mb, rss_after_inference_mb,
     ))
     pooled = _metrics_from_confusion(pooled_cm)
     print("  {} POOLED: n={} accuracy={:.4f} macro_f1={:.4f}".format(
@@ -397,6 +422,8 @@ def run_task(folder_name, task, engine, feature_set, train_designs,
         for design in val_designs
     }
     train_delays = np.concatenate([train[design][1] for design in train_designs])
+    # Keep class boundaries training-only and unchanged for validation, fit,
+    # and final test evaluation.
     # Five equal-frequency bins are derived exclusively from the concatenated
     # training-design delays and reused unchanged for tuning, fit, and test.
     class_edges = np.quantile(
@@ -418,14 +445,19 @@ def run_task(folder_name, task, engine, feature_set, train_designs,
     ])
     X_train = np.concatenate([train[design][0] for design in train_designs], axis=0)
     del train
+    rss_before_fit_mb = _rss_mb()
     tree = DecisionTreeClassifier(**best_params)
+    fit_started = time.perf_counter()
     tree.fit(X_train, y_train)
+    fit_seconds = time.perf_counter() - fit_started
+    rss_after_fit_mb = _rss_mb()
     del X_train, y_train
 
     print("{}: evaluating {} validation designs".format(task.title, len(val_designs)))
     val_rows, _, _ = _score_designs(
         task, engine, tree, val_designs, feature_names, class_edges, best_params,
-        val_score, feature_set, train_designs, label="val",
+        val_score, feature_set, train_designs, fit_seconds, rss_before_fit_mb,
+        rss_after_fit_mb, label="val",
     )
     _write_metrics(output_dir / "val_metrics.csv", val_rows)
 
@@ -433,10 +465,11 @@ def run_task(folder_name, task, engine, feature_set, train_designs,
     # Do not accidentally append this run's predictions to an older run.
     if predictions_path.exists():
         predictions_path.unlink()
-    print("{}: evaluating {} held-out test designs".format(task.title, len(test_designs)))
+    print("{}: evaluating {} held-out designs".format(task.title, len(test_designs)))
     metric_rows, design_metric_rows, pooled_cm = _score_designs(
         task, engine, tree, test_designs, feature_names, class_edges, best_params,
-        val_score, feature_set, train_designs, predictions_path=predictions_path,
+        val_score, feature_set, train_designs, fit_seconds, rss_before_fit_mb,
+        rss_after_fit_mb, predictions_path=predictions_path,
         label="test",
     )
     _write_metrics(output_dir / "metrics.csv", metric_rows)

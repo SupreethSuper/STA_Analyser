@@ -24,7 +24,7 @@ scores produced along the way are therefore not the project's real scores.
 Run with the project environment, which has the DGL package needed to read
 the graphs:
 
-    ../.venv312/Scripts/python.exe check_tree_forest_output.py
+    ../.venv312/Scripts/python.exe -m evaluation.check_tree_forest_output
 
 Exit code 0 means every check passed, and 1 means at least one failed.
 """
@@ -51,12 +51,12 @@ from sklearn.metrics import f1_score
 from sklearn.tree import DecisionTreeRegressor
 from sklearn.utils.multiclass import type_of_target
 
-import decision_tree as dt
 import paths
-import random_forest_baseline as rf
+from models import decision_tree as dt
+from models import random_forest as rf
 
 
-HERE = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parents[1]
 CLASS_NAMES = ["C1", "C2", "C3", "C4", "C5"]
 TASKS = (("net", "net_delay"), ("cell", "cell_delay"))
 FOREST_JOBS = "4"
@@ -127,8 +127,8 @@ def source_verdict(built, imported):
 
 def check_source():
     header("1. SOURCE CODE")
-    for filename in ("decision_tree.py", "random_forest_baseline.py"):
-        text = (HERE / filename).read_text(encoding="utf-8")
+    for filename in ("models/decision_tree.py", "models/random_forest.py"):
+        text = (REPO_ROOT / filename).read_text(encoding="utf-8")
         built, imported = scan_source(text)
         print("  {}: builds {}".format(filename, dict(built)))
         print("    scikit-learn imports: {}".format(sorted(imported)))
@@ -194,7 +194,7 @@ def run_forest(task_key, out_root):
     """Run the forest script's own command line, using its documented --quick mode."""
     arguments = sys.argv
     sys.argv = [
-        "random_forest_baseline.py", "--quick", "--task", task_key, "--seeds", str(SEED),
+        "models.random_forest", "--quick", "--task", task_key, "--seeds", str(SEED),
         "--jobs", FOREST_JOBS, "--out", str(out_root),
     ]
     try:
@@ -298,7 +298,7 @@ def check_metric_columns(name, metrics):
 
 
 def check_tree_files(name, task_dir):
-    """decision_tree.py saves one row per sample, so check the predictions themselves."""
+    """The decision-tree module saves one row per sample; check its predictions."""
     rows = read_csv(task_dir / "pooled_predictions.csv")
     metrics = read_csv(task_dir / "metrics.csv")
     pooled = next(row for row in metrics if row["design"] == "POOLED")
@@ -340,7 +340,7 @@ def check_tree_files(name, task_dir):
 
 
 def check_forest_files(name, task_dir):
-    """random_forest_baseline.py saves no per-sample rows, so check its summaries."""
+    """The random-forest module saves no per-sample rows, so check its summaries."""
     metrics = read_csv(task_dir / "metrics.csv")
     confusion_rows = read_csv(task_dir / "confusion_matrix.csv")
     metadata = json.loads((task_dir / "metadata.json").read_text(encoding="utf-8"))

@@ -3,7 +3,7 @@
 Changes vs. upstream:
   * graph location and the train/val/test split come from paths.py
     (paths.GRAPH_DIR, paths.get_split) instead of a hardcoded 14/7 split;
-  * the device comes from device.py (CPU when DGL has no CUDA build);
+  * the device comes from models/device.py (CPU when DGL has no CUDA build);
   * nothing is loaded at import time -- call load_split();
   * a GraphStore can keep only N graphs resident (--resident) and reload the
     rest from disk on use, for machines without RAM for every graph at once.
@@ -20,7 +20,7 @@ import torch
 import dgl
 
 import paths
-from device import DEV, sync
+from .device import DEV, sync
 
 
 def gen_topo(g_hetero):
@@ -53,7 +53,7 @@ def _read_graph(design):
 
 def _index_sets(g, topo, topo_time):
     # DGL wants node ids in the graph's own idtype: the authors' graphs are
-    # int32, the ones make_dataset.py writes are int64.
+    # int32, the ones preprocessing/make_dataset.py writes are int64.
     topo = [t.type(g.idtype) for t in topo]
     return {'input_nodes': (g.ndata['nf'][:, 1] < 0.5).nonzero().flatten().type(g.idtype),
             'output_nodes': (g.ndata['nf'][:, 1] > 0.5).nonzero().flatten().type(g.idtype),

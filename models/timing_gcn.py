@@ -1,7 +1,7 @@
 """TimingGCN model (copied from TimingPredict/model.py, DAC 2022).
 
 Only change: SignalProp allocates on the input's device instead of a hardcoded
-'cuda', so the model runs on CPU or GPU (see device.py).
+'cuda', so the model runs on CPU or GPU (see models/device.py).
 """
 import torch
 import torch.nn.functional as F

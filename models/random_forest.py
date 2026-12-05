@@ -15,12 +15,12 @@ Examples
 --------
 Small end-to-end check (recommended first command):
 
-    ../.venv312/Scripts/python.exe random_forest_baseline.py --quick --task net --seeds 42
+    ../.venv312/Scripts/python.exe -m models.random_forest --quick --task net --seeds 42
 
 Full experiment on the active approach (paths.APPROACH), or a chosen one:
 
-    ../.venv312/Scripts/python.exe random_forest_baseline.py --task both --seeds 0 1 2 3 4 5 6
-    ../.venv312/Scripts/python.exe random_forest_baseline.py --approach 2
+    ../.venv312/Scripts/python.exe -m models.random_forest --task both --seeds 0 1 2 3 4 5 6
+    ../.venv312/Scripts/python.exe -m models.random_forest --approach 2
 """
 
 import argparse
@@ -38,6 +38,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+import psutil
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import confusion_matrix
 
@@ -49,6 +50,7 @@ CLASS_IDS = np.arange(N_CLASSES)
 CLASS_LABELS = ["C1", "C2", "C3", "C4", "C5"]
 SAMPLING_SEED = 42
 DEFAULT_SEEDS = (0, 1, 2, 3, 4, 5, 6)
+PROCESS = psutil.Process()
 
 # These are intentionally modest: model selection happens on the validation
 # designs only, while still being practical on a student laptop.
@@ -129,6 +131,11 @@ def _metrics_from_confusion(cm):
         "f1": f1,
         "support": true_support,
     }
+
+
+def _rss_mb():
+    """Return the current process resident set size in MiB."""
+    return PROCESS.memory_info().rss / (1024 ** 2)
 
 
 def _validated_design(task, engine, design, feature_names):
@@ -246,7 +253,8 @@ def _tune_forest(data, val_data, designs, class_edges, configs,
 
 
 def _metric_row(task_name, seed, design, cm, feature_set, config,
-                val_score, fit_seconds, predict_seconds):
+                val_score, fit_seconds, predict_seconds,
+                rss_before_fit_mb, rss_after_fit_mb, rss_after_inference_mb):
     metrics = _metrics_from_confusion(cm)
     row = {
         "task": task_name,
@@ -260,6 +268,9 @@ def _metric_row(task_name, seed, design, cm, feature_set, config,
         "val_macro_f1": val_score,
         "fit_seconds": fit_seconds,
         "predict_seconds": predict_seconds,
+        "rss_before_fit_mb": rss_before_fit_mb,
+        "rss_after_fit_mb": rss_after_fit_mb,
+        "rss_after_inference_mb": rss_after_inference_mb,
         "params": json.dumps(config, sort_keys=True),
     }
     for index, label in enumerate(CLASS_LABELS):
@@ -272,7 +283,8 @@ def _metric_row(task_name, seed, design, cm, feature_set, config,
 
 def _evaluate_seed(task_name, task, engine, model, seed, test_designs,
                    feature_names, feature_set, class_edges, config,
-                   val_score, fit_seconds, label="test"):
+                   val_score, fit_seconds, rss_before_fit_mb,
+                   rss_after_fit_mb, label="test"):
     rows = []
     confusion_rows = []
     pooled_cm = np.zeros((N_CLASSES, N_CLASSES), dtype=np.int64)
@@ -280,15 +292,17 @@ def _evaluate_seed(task_name, task, engine, model, seed, test_designs,
     for design in test_designs:
         X_test, delay_ns = _validated_design(task, engine, design, feature_names)
         y_true = _classes(delay_ns, class_edges)
-        started = time.time()
+        started = time.perf_counter()
         y_pred = model.predict(X_test).astype(np.int8)
-        predict_seconds = time.time() - started
+        predict_seconds = time.perf_counter() - started
         total_predict_seconds += predict_seconds
+        rss_after_inference_mb = _rss_mb()
         cm = confusion_matrix(y_true, y_pred, labels=CLASS_IDS)
         pooled_cm += cm
         row = _metric_row(
             task_name, seed, design, cm, feature_set, config, val_score,
-            fit_seconds, predict_seconds,
+            fit_seconds, predict_seconds, rss_before_fit_mb, rss_after_fit_mb,
+            rss_after_inference_mb,
         )
         rows.append(row)
         print(
@@ -301,7 +315,8 @@ def _evaluate_seed(task_name, task, engine, model, seed, test_designs,
 
     pooled = _metric_row(
         task_name, seed, "POOLED", pooled_cm, feature_set, config, val_score,
-        fit_seconds, total_predict_seconds,
+        fit_seconds, total_predict_seconds, rss_before_fit_mb, rss_after_fit_mb,
+        rss_after_inference_mb,
     )
     rows.append(pooled)
     for true_index, true_label in enumerate(CLASS_LABELS):
@@ -396,7 +411,9 @@ def _save_plots(output_dir, task_title, pooled_rows, confusion_matrices,
 def _summary_rows(task_name, pooled_rows):
     rows = []
     for metric in ("accuracy", "macro_f1", "weighted_f1", "fit_seconds",
-                   "predict_seconds"):
+                   "predict_seconds", "val_macro_f1",
+                   "rss_before_fit_mb", "rss_after_fit_mb",
+                   "rss_after_inference_mb"):
         values = np.array([row[metric] for row in pooled_rows], dtype=np.float64)
         rows.append(
             {
@@ -458,9 +475,11 @@ def run_task(task_name, task, engine, feature_set, train_designs, val_designs,
         model = _make_forest(
             best_config, seed, final_estimators, max_samples, jobs
         )
-        started = time.time()
+        rss_before_fit_mb = _rss_mb()
+        started = time.perf_counter()
         model.fit(X_train, y_train)
-        fit_seconds = time.time() - started
+        fit_seconds = time.perf_counter() - started
+        rss_after_fit_mb = _rss_mb()
         print(
             "seed {} fitted {:,} samples in {:.1f}s".format(
                 seed, len(y_train), fit_seconds
@@ -469,13 +488,15 @@ def run_task(task_name, task, engine, feature_set, train_designs, val_designs,
         )
         vrows, _, _ = _evaluate_seed(
             task_name, task, engine, model, seed, val_designs, feature_names,
-            feature_set, class_edges, best_config, val_score, fit_seconds, label="val",
+            feature_set, class_edges, best_config, val_score, fit_seconds,
+            rss_before_fit_mb, rss_after_fit_mb, label="val",
         )
         val_metric_rows.extend(vrows)
         val_pooled_rows.append(vrows[-1])
         rows, cms, pooled_cm = _evaluate_seed(
             task_name, task, engine, model, seed, test_designs, feature_names,
             feature_set, class_edges, best_config, val_score, fit_seconds,
+            rss_before_fit_mb, rss_after_fit_mb,
         )
         metric_rows.extend(rows)
         confusion_rows.extend(cms)

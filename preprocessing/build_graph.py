@@ -4,11 +4,11 @@
 Phase 1: structure only (stdlib, no torch/dgl).  Nodes are pins; edges are net
 arcs (driver pin -> sink pin) and cell arcs (cell input pin -> cell output pin).
 
-Usage:  python -I build_graph.py <dataset_root> <design> [<design> ...]
-        python -I build_graph.py <dataset_root> --all
-        python -I build_graph.py --dir <hardened_design_dir> [--lef <path>]
+Usage:  python -I preprocessing/build_graph.py <dataset_root> <design> [<design> ...]
+        python -I preprocessing/build_graph.py <dataset_root> --all
+        python -I preprocessing/build_graph.py --dir <hardened_design_dir> [--lef <path>]
 
-(The LEF defaults to paths.LEF_FILE; the full dataset build is make_dataset.py.)
+(The LEF defaults to paths.LEF_FILE; the full dataset build is preprocessing/make_dataset.py.)
 
 The --dir form ingests any freshly hardened design -- the files are located by
 extension rather than by the dataset's own naming, so an OpenLane run of, say,
@@ -457,7 +457,7 @@ REF = {
 def default_lef(near):
     """Find the sky130 LEF: the dataset ships it, a fresh OpenLane run does not.
     The location comes from paths.py (netlists/techlib); same PDK for every design."""
-    sys.path.insert(0, str(Path(__file__).resolve().parent))   # works under python -I too
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # works under python -I too
     import paths
     near = Path(near)
     for f in (paths.LEF_FILE, near / 'techlib' / 'merged_unpadded.lef',

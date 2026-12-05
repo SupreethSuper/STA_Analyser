@@ -1,12 +1,12 @@
 """Test the best saved TimingGCN model without training any further.
 
-Picks up where train_gnn.py left off: loads checkpoints/best.pth (the epoch
-with the lowest validation propagated arrival-time loss so far), evaluates it
-on the train / val / test designs of the active split, and writes the results.
-Safe to run while train_gnn.py is still training: the checkpoint is read into
-memory in one go, and every output gets a `runaway_` prefix so nothing that
-train_gnn.py writes (stdout.log, history.csv, summary.json, per_design.csv)
-is overwritten.
+Picks up where models.train_timing_gcn left off: loads checkpoints/best.pth
+(the epoch with the lowest validation propagated n_atslew loss so far:
+cone-relative arrival plus transformed slew), evaluates it on the train / val /
+test designs of the active split, and writes the results. Safe to run while
+training continues: the checkpoint is read into memory in one go, and every
+output gets a `runaway_` prefix so nothing the training module writes is
+overwritten.
 
 All locations come from paths.py (paths.gnn_results_dir / paths.gnn_checkpoint).
 Outputs, in results/gnn_approach<N>/:
@@ -15,9 +15,9 @@ Outputs, in results/gnn_approach<N>/:
     runaway_loss_curves.png  train vs validation loss up to now (from history.csv)
     runaway_stdout.log
 
-    ../.venv312/Scripts/python.exe gnn_runaway.py                 # best.pth of paths.APPROACH
-    ../.venv312/Scripts/python.exe gnn_runaway.py --which last    # the latest epoch instead
-    ../.venv312/Scripts/python.exe gnn_runaway.py --ckpt some/other.pth
+    ../.venv312/Scripts/python.exe -m models.evaluate_timing_gcn
+    ../.venv312/Scripts/python.exe -m models.evaluate_timing_gcn --which last
+    ../.venv312/Scripts/python.exe -m models.evaluate_timing_gcn --ckpt some/other.pth
 """
 import argparse
 import csv
@@ -27,15 +27,15 @@ import time
 from pathlib import Path
 
 import paths
-paths.ensure_venv('dgl')        # `python gnn_runaway.py` with the system Python -> re-run in ../.venv312
+paths.ensure_venv('dgl')        # module invocation is repeated in ../.venv312 if needed
 
 import torch
 
-import tee
-import train_gnn as tg          # per_design, mean_by_split, write_csv, plot_history, log
-from data_graph import load_split
-from device import DEV
-from model import TimingGCN
+from . import tee
+from . import train_timing_gcn as tg  # per_design, mean_by_split, write_csv, plot_history, log
+from .data_graph import load_split
+from .device import DEV
+from .timing_gcn import TimingGCN
 
 
 def get_parser():

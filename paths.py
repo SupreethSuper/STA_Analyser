@@ -104,8 +104,8 @@ LIBERTY_CACHE = CACHE_DIR / "liberty.pkl"
 KMEANS_CACHE_DIR = CACHE_DIR / "kmeans"          # k-means feature cache *.npz
 RESULTS_DIR = STA_ANALYSER_DIR / "results"       # every run's outputs
 # GNN (TimingGCN) scripts; their per-approach outputs: see gnn_results_dir()
-GNN_TRAIN_SCRIPT = STA_ANALYSER_DIR / "train_gnn.py"      # trains, keeps checkpoints/best.pth
-GNN_RUNAWAY_SCRIPT = STA_ANALYSER_DIR / "gnn_runaway.py"  # tests best.pth, no training
+GNN_TRAIN_SCRIPT = STA_ANALYSER_DIR / "models" / "train_timing_gcn.py"
+GNN_RUNAWAY_SCRIPT = STA_ANALYSER_DIR / "models" / "evaluate_timing_gcn.py"
 OPENLANE_KIT_DIR = STA_ANALYSER_DIR / "openlane"  # block specs + hardening helpers
 # one Python 3.12 env per OS, side by side, so copying the folder between
 # Windows and Linux never overwrites the other machine's environment
@@ -175,7 +175,7 @@ SPLITS = {
 #   "quick"  7 small benchmarks, for smoke tests.
 #   "1"      Approach 1 (needs the hardened GPU blocks -- not used in the final run).
 #   "2"      Approach 2 (needs the hardened GPU blocks -- not used in the final run).
-# Finalized on 2026-11-30 as "bench": do NOT run compare_approaches.py --apply
+# Finalized on 2026-11-30 as "bench": do NOT run evaluation.compare_models --apply
 # or run_all_linux.sh's approach step, which would overwrite this line.
 APPROACH = "bench"
 
@@ -190,7 +190,7 @@ def active_approach(override=None):
 
 
 def gnn_results_dir(approach=None):
-    """results/gnn_approach<N>/ -- train_gnn.py's and gnn_runaway.py's output folder."""
+    """results/gnn_approach<N>/ -- TimingGCN training and evaluation outputs."""
     return RESULTS_DIR / "gnn_approach{}".format(active_approach(approach))
 
 
@@ -229,7 +229,8 @@ def get_split(approach=None, require_graphs=True, graph_dir=None, verbose=True):
             if not split[k]:
                 raise FileNotFoundError(
                     "approach {}: the {} split has no designs with a graph in {}.  "
-                    "Build them with make_dataset.py (GPU designs need harden_all.sh first)."
+                    "Build them with python -m preprocessing.make_dataset "
+                    "(GPU designs need the external hardening workflow first)."
                     .format(a, k, graph_dir or GRAPH_DIR))
     return split["train"], split["val"], split["test"]
 
@@ -248,7 +249,12 @@ def ensure_venv(module="dgl"):
         import subprocess
         print("[paths] no '{}' in {}; re-running with {}".format(module, here, VENV_PYTHON),
               file=sys.stderr, flush=True)
-        sys.exit(subprocess.call([str(VENV_PYTHON)] + sys.argv))
+        main_spec = getattr(sys.modules.get("__main__"), "__spec__", None)
+        if main_spec is not None and main_spec.name:
+            command = [str(VENV_PYTHON), "-m", main_spec.name] + sys.argv[1:]
+        else:
+            command = [str(VENV_PYTHON)] + sys.argv
+        sys.exit(subprocess.call(command))
     raise SystemExit("'{}' is not installed in {} and the project venv {} was not found.\n"
                      "Create it (see README) or run with an interpreter that has {}."
                      .format(module, here, VENV_DIR, module))
@@ -302,14 +308,15 @@ class paths():
     """
 
     def dependency_paths(self):
-        net_delay_file  = r"k_means_net_delay.py"     # also holds the shared k-means engine
-        cell_delay_file = r"k_means_Cell_delay.py"
-        return _here(net_delay_file), _here(cell_delay_file)
+        """Return the shared net-delay engine and cell-delay wrapper paths."""
+        net_delay_file = _here("models/kmeans.py")     # also holds the shared k-means engine
+        cell_delay_file = _here("models/kmeans_cell_delay.py")
+        return net_delay_file, cell_delay_file
 
     def dataset_files(self):
         dataset_path = str(GRAPH_DIR)                 # <design>.graph.bin
         cache_path   = str(KMEANS_CACHE_DIR)          # feature cache *.npz
-        tee_path     = str(STA_ANALYSER_DIR)          # folder holding tee.py
+        tee_path     = str(STA_ANALYSER_DIR / "models")  # folder holding models/tee.py
         result_path  = str(RESULTS_DIR)               # run outputs
         return dataset_path, cache_path, tee_path, result_path
 

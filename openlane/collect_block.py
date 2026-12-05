@@ -15,7 +15,7 @@ paths.HARDENED_DIR/<design>/ then holds, named exactly like netlists/<design>/:
     sta.log, harden.json       WNS/TNS and run metadata
 If OpenSTA is not available (e.g. a dockerized flow), LibreLane's per-corner
 SDFs <d>.nom_ff_n40C_1v95.sdf / <d>.nom_ss_100C_1v60.sdf are used instead;
-make_dataset.py accepts that pair.
+preprocessing/make_dataset.py accepts that pair.
 """
 import argparse
 import csv

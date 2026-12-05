@@ -1,7 +1,11 @@
 # TimingPredict — complete DNA analysis of `C:\Users\supre\Downloads\TimingPredict`
 
+> Historical technical notes: the README is the authoritative guide for current
+> commands and results. Source references below use the reorganized repository
+> paths where they refer to files in this checkout.
+
 *Written 2026-10-18. Every number in this document was verified against the files
-on disk in this folder: file reads, record counts, a `build_graph.py` run over 7
+on disk in this folder: file reads, record counts, a `preprocessing/build_graph.py` run over 7
 designs, and a DGL load of `spm.graph.bin`. Nothing is quoted from the paper that
 is not also in the code or README.*
 
@@ -14,9 +18,9 @@ about this repo comes from not separating them:
 
 | Layer | What it is | Where it lives | Size |
 |---|---|---|---|
-| **A — the published model** | The official code for the DAC 2022 paper *"A Timing Engine Inspired Graph Neural Network Model for Pre-Routing Slack Prediction"* (Guo, Liu, Gu, Zhang, Pan, Lin) | `model.py`, `data_graph.py`, `train_gnn.py`, `tee.py` + 6 baseline files | ~60 KB |
+| **A — the published model** | The official code for the DAC 2022 paper *"A Timing Engine Inspired Graph Neural Network Model for Pre-Routing Slack Prediction"* (Guo, Liu, Gu, Zhang, Pan, Lin) | `models/timing_gcn.py`, `models/data_graph.py`, `models/train_timing_gcn.py`, `models/tee.py` + 6 baseline files | ~60 KB |
 | **B — the raw dataset** | 21 open-source chip designs taken all the way through place-and-route in SkyWater sky130, captured as the actual EDA files (Verilog, DEF, SPEF, SDC, SDF) | `netlists/` + `netlists/techlib/` | **3.5 GB** |
-| **C — a locally built ingest pipeline** | A second, independent implementation that *rebuilds* the model's binary graphs from layer B, plus an OpenLane path to add brand-new designs (a GPU) to the dataset | `build_graph.py`, `liberty_lut.py`, `sta_ref.py`, `make_dataset.py`, `device.py`, `openlane/` | ~70 KB |
+| **C — a locally built ingest pipeline** | A second, independent implementation that *rebuilds* the model's binary graphs from layer B, plus an OpenLane path to add brand-new designs (a GPU) to the dataset | `preprocessing/build_graph.py`, `preprocessing/liberty_lut.py`, `preprocessing/sta_ref.py`, `preprocessing/make_dataset.py`, `models/device.py`, `openlane/` | ~70 KB |
 
 Layer C was added locally on 13–16 Oct 2025 by whoever set this folder up. It is
 not part of the upstream repo; `git status` shows those files as untracked.
@@ -146,7 +150,7 @@ lu_table_template ("del_1_7_7") {
 
 7 input-slew points × 7 output-load points. That is *natively* 7×7, so the model
 can consume the library tables with **no resampling at all** — which is exactly
-why `liberty_lut.py` sets `LUT_SZ = 7` and the cell edge feature is 512 wide
+why `preprocessing/liberty_lut.py` sets `LUT_SZ = 7` and the cell edge feature is 512 wide
 (§5). A different PDK with, say, 8×8 tables would need interpolation.
 
 ### Per-design targets
@@ -182,7 +186,7 @@ have ground truth that only exists after routing.
 
 Columns: `clk` from the SDC `create_clock`; `comps` from the DEF `COMPONENTS`
 header; `die` from `DIEAREA`; and the four graph counts, which are the published
-reference numbers hardcoded in `build_graph.py:REF` and which the local builder
+reference numbers hardcoded in `preprocessing/build_graph.py:REF` and which the local builder
 reproduces exactly (§8).
 
 | design | clk (ns) | DEF comps | die (µm) | graph nodes | net edges | cell edges | endpoints | what it is |
@@ -218,7 +222,7 @@ it is what lets the paper claim the model generalises across design sizes.
 57,366 components but yields only 40,208 cell timing arcs. That is not an error:
 roughly 50–70 % of placed instances are **physical-only** cells —
 `decap_*` (decoupling capacitors), `fill_*` (filler), `tapvpwrvgnd_*` (well
-taps). They have no signal pins and no timing arcs. `build_graph.py` drops them
+taps). They have no signal pins and no timing arcs. `preprocessing/build_graph.py` drops them
 with
 
 ```python
@@ -371,7 +375,7 @@ Two details worth internalising:
    slow). That is why every number in the SDF is a genuine `min::max` pair — one
    value spanning both corners. A modern LibreLane run instead writes one SDF per
    corner where `min == max`; layer C handles that case explicitly, in
-   `build_graph.py:parse_sdf_pair`.
+   `preprocessing/build_graph.py:parse_sdf_pair`.
 2. **`report_wns` / `report_tns` print to stdout and are never saved.** Worst and
    total negative slack — the headline design-quality numbers — exist nowhere in
    the dataset. Layer C's `openlane/README.md` calls this out: they are "the only
@@ -452,7 +456,7 @@ Two details that explain code elsewhere:
   clock-tree latency applied.
 - Pins with no timing requirement carry a sentinel of
   `±1000000043329398871556523614962693701632`, i.e. **±1e39**. That is precisely
-  what `data_graph.py` masks out with
+  what `models/data_graph.py` masks out with
 
   ```python
   invalid_nodes = torch.abs(g.ndata['n_ats']) > 1e20   # ignore all uninitialized stray pins
@@ -472,7 +476,7 @@ Two details that explain code elsewhere:
 
 ### `data/8_rat/<design>.graph.bin` — 21 DGL heterographs, 2.2 GB
 
-This is the only thing `data_graph.py` reads. Sizes range from
+This is the only thing `models/data_graph.py` reads. Sizes range from
 `spm.graph.bin` 1.6 MB to `aes256.graph.bin` 430 MB.
 
 Verified schema, by loading `spm.graph.bin` (1,121 nodes, 765 net edges,
@@ -546,7 +550,7 @@ The 4 table kinds, in order: `cell_rise`, `cell_fall`, `rise_transition`,
 `fall_transition`. The nesting is `for corner in (E, L): for kind in (...)`, so
 slot index = `corner_index * 4 + kind_index`, giving 8 slots.
 
-This is exactly what `model.py:51` relies on when the GCNII baseline does
+This is exactly what `models/timing_gcn.py:51` relies on when the GCNII baseline does
 `g_hetero.edges['cell_out'].data['ef'][:, 120:512].reshape(len(ca), 2*4, 49)` —
 skip the axes, reshape the values into 8 tables of 49.
 
@@ -562,7 +566,7 @@ generic GNN, and it is also what lets it generalise to cells it saw rarely.
 
 A pickle of the fully parsed Liberty data for both corners:
 `{corner: {'caps', 'arcs', 'checks', 'senses'}}`. It exists so the 84 MB of
-`.lib` text is parsed once instead of once per design — `liberty_lut.py` prints
+`.lib` text is parsed once instead of once per design — `preprocessing/liberty_lut.py` prints
 its own timing when it builds it.
 
 ### `checkpoints/` — 2.7 MB, three short local runs
@@ -616,12 +620,12 @@ them are on the path to the paper's headline result.
 
 | file | role |
 |---|---|
-| `data_graph.py` | **the data reader.** Loads all 21 `.graph.bin`, derives `n_net_delays_log = log(1e-4 + d) + 7.6`, masks the ±1e39 stray pins, builds `n_atslew = concat(n_ats, log(1e-4 + n_slews) + 3)` (8 channels), computes the topological level list, and pre-computes the node-role index sets (`input_nodes`, `output_nodes`, `pi_nodes`, `po_nodes`, `endpoints`) |
-| `model.py` | **the model.** `MLP`, `NetConv`, `SignalProp`, `TimingGCN`, plus the `AllConv` / `DeepGCNII` baseline |
-| `train_gnn.py` | **train and test.** `--test_iter` to score a saved model, `--checkpoint` to name a run, `--no_netdelay` / `--no_celldelay` / `--no_groundtruth` ablations |
-| `tee.py` | mirrors stdout/stderr into the checkpoint directory |
+| `models/data_graph.py` | **the data reader.** Loads all 21 `.graph.bin`, derives `n_net_delays_log = log(1e-4 + d) + 7.6`, masks the ±1e39 stray pins, builds `n_atslew = concat(n_ats, log(1e-4 + n_slews) + 3)` (8 channels), computes the topological level list, and pre-computes the node-role index sets (`input_nodes`, `output_nodes`, `pi_nodes`, `po_nodes`, `endpoints`) |
+| `models/timing_gcn.py` | **the model.** `MLP`, `NetConv`, `SignalProp`, `TimingGCN`, plus the `AllConv` / `DeepGCNII` baseline |
+| `models/train_timing_gcn.py` | **train and test.** `--test_iter` to score a saved model, `--checkpoint` to name a run, `--no_netdelay` / `--no_celldelay` / `--no_groundtruth` ablations |
+| `models/tee.py` | mirrors stdout/stderr into the checkpoint directory |
 
-The train/test split lives in `data_graph.py` and is fixed by construction:
+The train/test split lives in `models/data_graph.py` and is fixed by construction:
 
 ```python
 random.seed(8026728)
@@ -661,16 +665,16 @@ than downloaded, and so new designs can be added.
 
 | file | job |
 |---|---|
-| `device.py` | 750 B. One place that decides CPU vs CUDA, honouring `TIMINGPREDICT_DEVICE`, plus a `sync()` that is a no-op off-GPU so timings stay honest. Exists because upstream hardcodes `.cuda()` and DGL ships no CUDA build for sm_120 / RTX 50-series |
-| `build_graph.py` | 19.8 KB, **stdlib only, no torch/dgl**. Parses the LEF (macro sizes, pin directions), the Verilog (instances, port bits, `assign` aliases), the SDF (`IOPATH` + `INTERCONNECT`) and the DEF (die, instance and port coordinates), and assembles the pin DAG. Also has `--dir` mode and `parse_sdf_pair` for one-SDF-per-corner flows |
-| `liberty_lut.py` | 9.9 KB. A brace-depth-tracking Liberty parser producing per-arc 7x7 LUTs, pin capacitances, constraint types and timing senses, cached to `cache/liberty.pkl` |
-| `sta_ref.py` | 4.9 KB. A pure-Python levelized forward static timing analysis (Kahn topological order, CSR-style linked adjacency) over the SDF-annotated DAG, producing arrival times |
-| `make_dataset.py` | 10.8 KB. Assembles all of the above into the DGL heterograph and writes `data/8_rat/<design>.graph.bin` |
+| `models/device.py` | 750 B. One place that decides CPU vs CUDA, honouring `TIMINGPREDICT_DEVICE`, plus a `sync()` that is a no-op off-GPU so timings stay honest. Exists because upstream hardcodes `.cuda()` and DGL ships no CUDA build for sm_120 / RTX 50-series |
+| `preprocessing/build_graph.py` | 19.8 KB, **stdlib only, no torch/dgl**. Parses the LEF (macro sizes, pin directions), the Verilog (instances, port bits, `assign` aliases), the SDF (`IOPATH` + `INTERCONNECT`) and the DEF (die, instance and port coordinates), and assembles the pin DAG. Also has `--dir` mode and `parse_sdf_pair` for one-SDF-per-corner flows |
+| `preprocessing/liberty_lut.py` | 9.9 KB. A brace-depth-tracking Liberty parser producing per-arc 7x7 LUTs, pin capacitances, constraint types and timing senses, cached to `cache/liberty.pkl` |
+| `preprocessing/sta_ref.py` | 4.9 KB. A pure-Python levelized forward static timing analysis (Kahn topological order, CSR-style linked adjacency) over the SDF-annotated DAG, producing arrival times |
+| `preprocessing/make_dataset.py` | 10.8 KB. Assembles all of the above into the DGL heterograph and writes `data/8_rat/<design>.graph.bin` |
 | `openlane/` | 48 KB. `README.md`, `harden.sh`, `fix_sv.py`, `mkconfig.py`, `sta_dataset_style.tcl`, and `tiny_gpu/config.ol{1,2}.json` + a wrapper RTL file |
 
 Several design decisions in there are worth noting because they show real care:
 
-- `build_graph.py:FILE_PATTERNS` locates each file **by extension, most specific
+- `preprocessing/build_graph.py:FILE_PATTERNS` locates each file **by extension, most specific
   pattern first, largest match within a pattern** — because the routed DEF is
   bigger than the floorplan DEF and the powered netlist bigger than the bare one.
   That is what makes `--dir` work on a fresh OpenLane run whose stage names
@@ -678,10 +682,10 @@ Several design decisions in there are worth noting because they show real care:
 - Conditioned `IOPATH` records (several per pin pair, one per `when` condition)
   are collapsed into one arc holding the **worst-case envelope**
   (`_merge_worst`: min of mins, max of maxes).
-- `make_dataset.py` builds the 512-wide feature **once per distinct
+- `preprocessing/make_dataset.py` builds the 512-wide feature **once per distinct
   `(master, from_pin, to_pin)`** and indexes it out per edge — the comment notes
   a per-edge Python loop would be "100x the work".
-- `sta_ref.py` handles `timing_sense` correctly: a `negative_unate` arc swaps
+- `preprocessing/sta_ref.py` handles `timing_sense` correctly: a `negative_unate` arc swaps
   rise and fall, a `non_unate` arc takes whichever input edge is worse.
 
 ### `openlane/` — hardening a GPU as a 22nd design
@@ -727,7 +731,7 @@ hardened design gets an SDF in exactly the dataset's format.
 
 | change | why |
 |---|---|
-| `.cuda()` → `device.py`'s `DEV`, `torch.cuda.synchronize()` → `sync()`, `device='cuda'` → `device=nf.device` | run on CPU-only or non-CUDA-DGL machines |
+| `.cuda()` → `models/device.py`'s `DEV`, `torch.cuda.synchronize()` → `sync()`, `device='cuda'` → `device=nf.device` | run on CPU-only or non-CUDA-DGL machines |
 | node id tensors `int32` → `int64` | DGL ≥ 2 rejects int32 node ids |
 | `random.sample(data_train.items(), k)` → `random.sample(list(...), k)` | Python ≥ 3.11 requires a sequence |
 | `batch_size = 7` → `min(env TIMINGPREDICT_BATCH, len(data_train))` | `random.sample` raises if the batch exceeds the train split |
@@ -802,7 +806,7 @@ on a cell output). Primary inputs are seeded with ground-truth
 `n_atslew` (`node_skip_level_o`), which is the equivalent of an STA engine's
 start points.
 
-This is also why `make_dataset.py` records `levels_even` and warns on an odd
+This is also why `preprocessing/make_dataset.py` records `levels_even` and warns on an odd
 count — an odd number would break the assertion.
 
 ### The differentiable LUT lookup
@@ -845,7 +849,7 @@ cell types it rarely saw.
 | 0:4 | arrival time `[E_rise, E_fall, L_rise, L_fall]` |
 | 4:8 | log-scaled slew, same ordering |
 
-`train_gnn.py:test()` scores only `[:, :4]` — the arrival times.
+`models/train_timing_gcn.py:test()` scores only `[:, :4]` — the arrival times.
 
 ### Training
 
@@ -893,7 +897,7 @@ say so.**
 
 ### The `DeepGCNII` baseline, for contrast
 
-Also in `model.py`: `AllConv` + `DeepGCNII`, a 60-layer GCNII with residual
+Also in `models/timing_gcn.py`: `AllConv` + `DeepGCNII`, a 60-layer GCNII with residual
 connections and initial-feature re-injection, operating on a *homogeneous*
 bidirectional graph (`gen_homobigraph_with_features` flattens the three edge
 types into one and mean-pools the 8 cell tables down to 8 numbers). It is the
@@ -911,7 +915,7 @@ Everything in this section was checked during this analysis, not inferred.
 **Structural reproduction is exact.** Running the local builder on seven designs:
 
 ```
-$ .venv312/Scripts/python.exe -I build_graph.py netlists \
+$ .venv312/Scripts/python.exe -I preprocessing/build_graph.py netlists \
       spm usb cic_decimator zipdiv xtea wbqspiflash usb_cdc_core
 
 design             nodes    net_e   cell_e   endpts   vs reference
@@ -940,12 +944,12 @@ epochs with falling losses.
 
 **`data/8_rat` in this folder was generated locally, not downloaded.** The
 mtimes say so: `cache/liberty.pkl` at 13 Oct 18:39, then all 21 `.graph.bin`
-between 18:42 and 18:43. So the labels come from `sta_ref.py`, **not** from the
+between 18:42 and 18:43. So the labels come from `preprocessing/sta_ref.py`, **not** from the
 `(ARRIVALTIMES)` block of the `.at.sdf` files sitting right there on disk.
 
 Two concrete consequences, both measured on `spm.graph.bin`:
 
-**1. `n_slews` is entirely zero.** 0 of 4,484 entries are non-zero. `sta_ref.py`
+**1. `n_slews` is entirely zero.** 0 of 4,484 entries are non-zero. `preprocessing/sta_ref.py`
 is honest about it in its own docstring:
 
 > Slews are not recoverable from SDF (it carries no transition times) and are
@@ -958,14 +962,14 @@ degenerate**. It does not break training (the reported R² uses `[:, :4]`), but 
 quarter of the loss term is learning a constant.
 
 **2. `n_ats` is cone-relative, not absolute.** Measured range for spm:
-0.0 to 2.774 ns. `sta_ref.py` starts every primary input *and every sequential
+0.0 to 2.774 ns. `preprocessing/sta_ref.py` starts every primary input *and every sequential
 output* at 0, and applies no clock latency and no SDC input delay — again stated
 plainly in its docstring ("cone-relative arrivals, not slacks"). The `.at.sdf`
 by contrast has absolute STA arrivals: `AT rst = 2.0` (matching
 `set_input_delay 2.0000`) and `AT clk = 0::0 / 5::5` for a 10 ns clock.
 
 Also, zero pins hit the ±1e39 sentinel in the locally built spm graph, whereas
-the published format expects strays (`data_graph.py` masks them) — another sign
+the published format expects strays (`models/data_graph.py` masks them) — another sign
 these labels were computed differently.
 
 **None of this makes the checkout broken.** It is internally consistent: train
@@ -979,7 +983,7 @@ conclusion for the cell-feature layout:
 
 ### The cheap, high-value fix
 
-Everything needed for real labels is already on disk. `build_graph.py:parse_sdf`
+Everything needed for real labels is already on disk. `preprocessing/build_graph.py:parse_sdf`
 currently matches only two record types:
 
 ```python
@@ -996,7 +1000,7 @@ EDA flow:
 - **slack**, as `RAT - AT`, which is the quantity in the paper's title and which
   nothing in this checkout currently computes
 
-`sta_ref.py` would then become what its own docstring says it is — a *reference*
+`preprocessing/sta_ref.py` would then become what its own docstring says it is — a *reference*
 implementation to check the parsed labels against, and the CPU baseline for a GPU
 timing kernel — rather than the source of the labels themselves.
 
@@ -1051,22 +1055,22 @@ openlane/hardened/
 ```
 netlists/<design>/*.v   ─┐
 netlists/<design>/*.sdf ─┤
-netlists/<design>/*.def ─┼─> build_graph.py ──> pin DAG (nodes + net/cell arcs)
+netlists/<design>/*.def ─┼─> preprocessing/build_graph.py ──> pin DAG (nodes + net/cell arcs)
 netlists/techlib/*.lef  ─┘                           │
                                                      │
-netlists/techlib/*.lib ──> liberty_lut.py ──> cache/liberty.pkl
+netlists/techlib/*.lib ──> preprocessing/liberty_lut.py ──> cache/liberty.pkl
                                      │               │
                                      ▼               ▼
-                             make_dataset.py <── sta_ref.py (labels)
+                             preprocessing/make_dataset.py <── preprocessing/sta_ref.py (labels)
                                      │
                                      ▼
                      data/8_rat/<design>.graph.bin   (21 files, 2.2 GB)
                                      │
                                      ▼
-                              data_graph.py ──> 14 train / 7 test
+                              models/data_graph.py ──> 14 train / 7 test
                                      │
                                      ▼
-                       train_gnn.py + model.py (TimingGCN)
+                       models/train_timing_gcn.py + models/timing_gcn.py (TimingGCN)
                                      │
                                      ▼
                       net delay · cell delay · arrival time
@@ -1078,23 +1082,23 @@ Everything needing torch/dgl must use the pinned interpreter, from the repo root
 
 ```bash
 # 1. parse both Liberty corners into the cache (only if cache/liberty.pkl is gone)
-.venv312/Scripts/python.exe -I liberty_lut.py netlists cache/liberty.pkl
+.venv312/Scripts/python.exe -I preprocessing/liberty_lut.py netlists cache/liberty.pkl
 
 # 2. structural sanity check against the published counts -- stdlib only, fast
-.venv312/Scripts/python.exe -I build_graph.py netlists spm usb cic_decimator
-.venv312/Scripts/python.exe -I build_graph.py netlists --all        # slow, 3.5 GB
+.venv312/Scripts/python.exe -I preprocessing/build_graph.py netlists spm usb cic_decimator
+.venv312/Scripts/python.exe -I preprocessing/build_graph.py netlists --all        # slow, 3.5 GB
 
 # 3. rebuild the DGL graphs (already done; ~2.2 GB of output)
-.venv312/Scripts/python.exe make_dataset.py netlists data/8_rat --all
+.venv312/Scripts/python.exe preprocessing/make_dataset.py netlists data/8_rat --all
 
 # 4. train on a laptop-sized subset
 TIMINGPREDICT_DESIGNS=spm,usb,cic_decimator,zipdiv,xtea,wbqspiflash,usb_cdc_core \
 TIMINGPREDICT_EPOCHS=200 \
 TIMINGPREDICT_BATCH=5 \
-.venv312/Scripts/python.exe train_gnn.py --checkpoint myrun
+.venv312/Scripts/python.exe models/train_timing_gcn.py --checkpoint myrun
 
 # 5. score a saved checkpoint
-.venv312/Scripts/python.exe train_gnn.py --test_iter 199 --checkpoint myrun
+.venv312/Scripts/python.exe models/train_timing_gcn.py --test_iter 199 --checkpoint myrun
 ```
 
 Useful environment variables (all added locally):
@@ -1120,7 +1124,7 @@ index:   0         1         2         3
 
 E arrivals combine with `min`, L arrivals with `max`. SDF's own ordering is
 `(rise_min::rise_max) (fall_min::fall_max)`, i.e. `[E_rise, L_rise, E_fall,
-L_fall]`, so it is permuted on the way in — `make_dataset.py:canon`.
+L_fall]`, so it is permuted on the way in — `preprocessing/make_dataset.py:canon`.
 
 ### Glossary
 
@@ -1157,8 +1161,8 @@ verbatim. It doubles as a map of the document: each numbered item under
 `C:\Users\supre\Downloads\TimingPredict` is a clone of the DAC'22 **TimingPredict**
 repo (Guo et al., *A Timing Engine Inspired Graph Neural Network Model for
 Pre-Routing Slack Prediction*) plus the raw 3.5 GB **sky130 / OpenLane** dataset
-under `netlists/`, plus a second, locally-written ingest pipeline (`build_graph.py`,
-`liberty_lut.py`, `sta_ref.py`, `make_dataset.py`, `device.py`, `openlane/`) that a
+under `netlists/`, plus a second, locally-written ingest pipeline (`preprocessing/build_graph.py`,
+`preprocessing/liberty_lut.py`, `preprocessing/sta_ref.py`, `preprocessing/make_dataset.py`, `models/device.py`, `openlane/`) that a
 developer added on 13–16 Oct 2025 to regenerate the binary graphs from raw EDA
 files and to extend the dataset with a hardened GPU.
 
@@ -1168,7 +1172,7 @@ involved, and the end-to-end data flow — a "complete DNA analysis". Nothing is
 to be modified; the only deliverable is `my_work/analysis.md`.
 
 Everything below is already verified in this session (file reads, greps,
-`build_graph.py` run on 7 designs, DGL load of `spm.graph.bin`). No further
+`preprocessing/build_graph.py` run on 7 designs, DGL load of `spm.graph.bin`). No further
 exploration is needed before writing.
 
 #### Deliverable
@@ -1210,7 +1214,7 @@ Explain it is the **TimingPredict/Dataset** repo content: 21 open-source RTL
 blocks each taken through OpenLane → OpenROAD → OpenSTA in sky130, captured at
 the *post-route* stage. Table with, per design: clock period, DEF COMPONENTS,
 die size, and the published graph counts (nodes / net edges / cell edges /
-endpoints) from `build_graph.py:REF`. Verified numbers to use:
+endpoints) from `preprocessing/build_graph.py:REF`. Verified numbers to use:
 
 | design | clk ns | DEF comps | die µm | nodes | net_e | cell_e | endpts |
 |---|---|---|---|---|---|---|---|
@@ -1240,7 +1244,7 @@ Note the composition bias worth flagging: 4 AES variants + aes_cipher + des +
 salsa20 + xtea = 8 of 21 are crypto datapaths; 4 are USB; one CPU; no GPU
 (the motivation for `openlane/`). Note that DEF COMPONENTS >> cell edges because
 ~50–70 % of placed instances are `decap`/`fill`/`tap` physical-only cells with no
-signal pins — `build_graph.py:PHYS_RE` drops them.
+signal pins — `preprocessing/build_graph.py:PHYS_RE` drops them.
 
 ##### 4. The seven raw file types and how they connect
 A diagram-style walkthrough keyed to one design directory (`netlists/spm/`),
@@ -1268,7 +1272,7 @@ explaining for each file what it holds and which GNN tensor depends on it:
   the directory name `data/8_rat` refers to — RAT = Required Arrival Time;
   `slack = RAT − AT`. Verified on spm: `.sdf` 5,354 lines vs `.at.sdf` 11,473,
   identical 1,553 INTERCONNECT / 700 IOPATH, plus 2,039 each of AT/SLEW/RAT.
-  Unconstrained pins carry ±1e39 sentinels — exactly what `data_graph.py` masks
+  Unconstrained pins carry ±1e39 sentinels — exactly what `models/data_graph.py` masks
   with `abs(n_ats) > 1e20`.
 - `techlib/` — the LEF (pin directions, macro sizes) and the two Liberty corners
   (pin capacitance → `nf[6:10]`, and the 7×7 delay/transition LUTs → the
@@ -1287,7 +1291,7 @@ explaining for each file what it holds and which GNN tensor depends on it:
   - The 512 = 120 axes + 392 values = `2 corners × 4 table kinds ×
     (1 valid flag + index_1[7] + index_2[7])` and `2 × 4 × 49`; table kinds are
     `cell_rise, cell_fall, rise_transition, fall_transition`. Tie this to
-    `model.py:51` reshaping `[:,120:512]` to `(E, 2*4, 49)`.
+    `models/timing_gcn.py:51` reshaping `[:,120:512]` to `(E, 2*4, 49)`.
 - `cache/liberty.pkl` — 6 MB pickle of the parsed Liberty (caps, arcs, checks,
   senses) so the 84 MB of `.lib` is parsed once.
 - `checkpoints/` — `smoke1`, `smoke2`, `pathtest`: three ~0.9 MB runs from
@@ -1304,11 +1308,11 @@ Make the core point: the files split into **three generations**, and most of the
 confusion is that generations 2 and 3 are not from the paper.
 
 **(a) Upstream, used by the paper's headline result (4 files)**
-`data_graph.py` (loads the 21 graphs, derives `n_net_delays_log`,
+`models/data_graph.py` (loads the 21 graphs, derives `n_net_delays_log`,
 `n_atslew`, the topological level list, and the node-role index sets; fixes the
 train/test split with `random.seed(8026728)` + `random.sample(..., 14)` →
-14 train / 7 test), `model.py` (`MLP`, `NetConv`, `SignalProp`, `TimingGCN`),
-`train_gnn.py` (train/test, `--test_iter`, `--checkpoint`), `tee.py` (log mirror).
+14 train / 7 test), `models/timing_gcn.py` (`MLP`, `NetConv`, `SignalProp`, `TimingGCN`),
+`models/train_timing_gcn.py` (train/test, `--test_iter`, `--checkpoint`), `models/tee.py` (log mirror).
 
 **(b) Upstream baselines and side-experiments (6 files) — dead in this checkout**
 `train_stat.py` + `data_stat.py` and `train_stat_rf.py` + `data_stat_cpu.py`
@@ -1323,15 +1327,15 @@ This is the second, independent pipeline that rebuilds `data/8_rat` from
 `netlists/` instead of downloading it:
 | file | job |
 |---|---|
-| `device.py` | one place deciding CPU vs CUDA (`TIMINGPREDICT_DEVICE`); upstream hardcoded `.cuda()`, and DGL has no sm_120 build |
-| `build_graph.py` | stdlib-only structural parse: LEF pin directions, Verilog instances/ports/aliases, SDF IOPATH/INTERCONNECT → the pin DAG. Also `--dir` mode and `parse_sdf_pair` for one-SDF-per-corner LibreLane output |
-| `liberty_lut.py` | brace-depth Liberty parser → per-arc 7×7 LUTs, pin caps, timing senses, into `cache/liberty.pkl` |
-| `sta_ref.py` | pure-Python levelized forward STA over the SDF-annotated DAG; produces the arrival-time labels |
-| `make_dataset.py` | assembles everything into the DGL heterograph and writes `data/8_rat/*.graph.bin` |
+| `models/device.py` | one place deciding CPU vs CUDA (`TIMINGPREDICT_DEVICE`); upstream hardcoded `.cuda()`, and DGL has no sm_120 build |
+| `preprocessing/build_graph.py` | stdlib-only structural parse: LEF pin directions, Verilog instances/ports/aliases, SDF IOPATH/INTERCONNECT → the pin DAG. Also `--dir` mode and `parse_sdf_pair` for one-SDF-per-corner LibreLane output |
+| `preprocessing/liberty_lut.py` | brace-depth Liberty parser → per-arc 7×7 LUTs, pin caps, timing senses, into `cache/liberty.pkl` |
+| `preprocessing/sta_ref.py` | pure-Python levelized forward STA over the SDF-annotated DAG; produces the arrival-time labels |
+| `preprocessing/make_dataset.py` | assembles everything into the DGL heterograph and writes `data/8_rat/*.graph.bin` |
 | `openlane/` | `README.md`, `harden.sh`, `fix_sv.py`, `mkconfig.py`, `sta_dataset_style.tcl`, `tiny_gpu/config.ol{1,2}.json` + wrapper RTL — a path to harden [adam-maj/tiny-gpu](https://github.com/adam-maj/tiny-gpu) in sky130 as a 22nd, GPU design |
 
 Also document the local changes to upstream (`git diff`: 4 files, +56/−19) —
-`.cuda()` → `device.py`, int32 → int64 node ids for DGL ≥ 2,
+`.cuda()` → `models/device.py`, int32 → int64 node ids for DGL ≥ 2,
 `random.sample(dict.items())` → `list(...)` for Python ≥ 3.11, and the
 `TIMINGPREDICT_DESIGNS` / `_EXTRA` / `_BATCH` / `_EPOCHS` env knobs that make a
 21-graph, several-GB dataset trainable on a 16 GB laptop.
@@ -1351,18 +1355,18 @@ the flattened 7×7 table), and the `groundtruth=True` teacher-forcing mode. Loss
 
 ##### 8. Verified status and the gaps that matter
 Report plainly what was checked in this session:
-- **Structure reproduces exactly.** `build_graph.py netlists spm usb
+- **Structure reproduces exactly.** `preprocessing/build_graph.py netlists spm usb
   cic_decimator zipdiv xtea wbqspiflash usb_cdc_core` → `EXACT` on all four
   counts for all 7. The "unmapped net" counts it prints are the VGND/VPWR
   `INTERCONNECT` records into filler cells, correctly dropped.
 - **The labels are not the authors'.** `data/8_rat` here was generated locally
   (mtimes 13 Oct 18:42–18:43, right after `cache/liberty.pkl` at 18:39), with
-  labels from `sta_ref.py`, not from the `.at.sdf` `(ARRIVALTIMES)` block.
+  labels from `preprocessing/sta_ref.py`, not from the `.at.sdf` `(ARRIVALTIMES)` block.
   Two concrete consequences, both verified on spm:
   1. `n_slews` is **all zero** (0 of 4,484 entries non-zero) — yet `.at.sdf`
      carries real `(SLEW ...)` per pin. Half of `n_atslew`'s 8 regression
      channels are therefore a constant, and `log(0.0001+0)+3 ≈ −6.21`.
-  2. `n_ats` is cone-relative (max 2.77 ns for spm) because `sta_ref.py` starts
+  2. `n_ats` is cone-relative (max 2.77 ns for spm) because `preprocessing/sta_ref.py` starts
      every primary input and every flop output at 0, ignoring SDC input delays
      and clock latency — whereas `.at.sdf` has absolute STA arrivals
      (`AT rst = 2.0`, matching `set_input_delay 2.0`; `AT clk = 0::0 / 5::5`).
@@ -1371,7 +1375,7 @@ Report plainly what was checked in this session:
   `openlane/README.md` warns the pretrained checkpoint "is not expected to
   transfer".
 - **The cheap fix to flag:** parse `(AT ...)` / `(SLEW ...)` / `(RAT ...)` out of
-  the `.at.sdf` that is already on disk. `build_graph.py:parse_sdf` currently
+  the `.at.sdf` that is already on disk. `preprocessing/build_graph.py:parse_sdf` currently
   reads only `IOPATH` and `INTERCONNECT`. That recovers real slews, absolute
   arrivals, and — via `RAT − AT` — the slack the paper's title is about.
 - The GPU extension is written but **not yet run**: `openlane/hardened/` does not
@@ -1383,7 +1387,7 @@ Report plainly what was checked in this session:
 - Disk map: `netlists/` 3.5 GB raw · `data/` 2.2 GB graphs · `techlib/` 83 MB ·
   `cache/` 6 MB · `checkpoints/` 2.7 MB · `openlane/` 48 KB.
 - The commands that actually work in this checkout, in order (liberty cache →
-  `build_graph.py` sanity check → `make_dataset.py` → `train_gnn.py` with the
+  `preprocessing/build_graph.py` sanity check → `preprocessing/make_dataset.py` → `models/train_timing_gcn.py` with the
   `TIMINGPREDICT_*` env vars), each with the `.venv312/Scripts/python.exe` prefix.
 - `.gitignore` reading: `netlists/`, `data/`, `cache/`, `checkpoints/` and the
   OpenLane run artifacts are all untracked — so only the ~17 `.py` files and

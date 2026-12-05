@@ -5,12 +5,12 @@ MiniBatchKMeans, StandardScaler, NearestNeighbors, KNeighborsRegressor, Ridge)
 and the scores (r2_score, confusion_matrix, f1_score, ...), numpy for the
 array work.  Two scripts share it:
 
-    k_means_net_delay.py     net delay  (this file)
-    k_means_Cell_delay.py    cell delay (imports this file)
+    models.kmeans            net delay  (this module)
+    models.kmeans_cell_delay cell delay (imports this module)
 
 The task.  One sample per net arc (driver pin -> sink pin) of data/8_rat; the
 label is the arc's wire delay 4-vector [E_rise, E_fall, L_rise, L_fall] and
-it is scored, like train_gnn.py:test_netdelay, in the
+it is scored, like models.train_timing_gcn:test_netdelay, in the
 n_net_delays_log = log(1e-4 + d) + 7.6 space.  Features are pre-route only:
 placement geometry of the arc and its net, and Liberty pin capacitances.
 
@@ -28,9 +28,11 @@ The search, all of it written as data to results/<script>/:
     engine    random init, restarts, mini-batch, design-balanced sampling
 Each configuration is fit on the training designs and scored on the
 validation and test designs of the split in paths.py (--approach; GPU blocks
-included).  The variant with the best validation R^2 is refit while tracking
-train and test error per iteration; it gets the plots, confusion matrices and
-cluster tables.  Test designs never influence a choice.
+included). Local ridge heads are the primary prediction method and determine
+the selected variant; other heads remain available for comparison. The
+selected variant is refit while tracking train and test error per iteration;
+it gets the plots, confusion matrices and cluster tables. Test designs never
+influence a choice.
 
 Classes (confusion matrix, F1): 5 equal-frequency bins of the late-corner
 worst delay max(L_rise, L_fall), bin edges from the training designs.  A
@@ -39,10 +41,10 @@ regression head's prediction is binned the same way.
 Run with the project venv; the per-design feature cache needs torch/dgl once,
 after that only numpy, sklearn and matplotlib:
 
-    ../.venv312/Scripts/python.exe k_means_net_delay.py                  # paths.APPROACH split
-    ../.venv312/Scripts/python.exe k_means_net_delay.py --approach 2     # another split
-    ../.venv312/Scripts/python.exe k_means_net_delay.py --quick          # 7 small designs, small grid
-    ../.venv312/Scripts/python.exe k_means_net_delay.py --max-iter 3     # every fit capped at 3 iterations
+    ../.venv312/Scripts/python.exe -m models.kmeans
+    ../.venv312/Scripts/python.exe -m models.kmeans --approach 2
+    ../.venv312/Scripts/python.exe -m models.kmeans --quick
+    ../.venv312/Scripts/python.exe -m models.kmeans --max-iter 3
 """
 import argparse
 import csv
@@ -55,6 +57,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import psutil
 from sklearn.cluster import KMeans, MiniBatchKMeans, kmeans_plusplus
 from sklearn.linear_model import Ridge
 from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score,
@@ -67,7 +70,7 @@ import paths
 # ---- every path is declared in paths.py ----
 dataset_path, cache_path, tee_path, result_path = paths.paths().dataset_files()
 
-sys.path.append(tee_path)   # so `import tee` finds tee.py (path from paths.py)
+sys.path.append(tee_path)   # so `import tee` finds models/tee.py
 import tee  # noqa: E402
 
 log = functools.partial(print, flush=True)
@@ -96,7 +99,7 @@ def get_split(approach=None, quick=False):
         if not ds:
             raise FileNotFoundError(
                 'approach {}: no {} design has a graph yet ({}). The GPU blocks need hardening first '
-                '(harden_all.sh / run_all_linux.sh on Linux, then make_dataset.py --all). Until then use '
+                '(the external hardening workflow on Linux, then preprocessing.make_dataset --all). Until then use '
                 '--approach bench (21 benchmarks) or --quick.'.format(
                     a, name, ', '.join(miss[:3]) + (', ...' if len(miss) > 3 else '')))
         out.append(ds)
@@ -113,8 +116,10 @@ M_MAX = max(SOFT_MS + tuple(m for m, _ in SOFTRIDGE))
 HEADS = (['mean'] + ['soft_m{}'.format(m) for m in SOFT_MS]
          + ['ridge_l{:g}'.format(l) for l in RIDGE_LAMS]
          + ['softridge_m{}_l{:g}'.format(m, l) for m, l in SOFTRIDGE])
+LOCAL_RIDGE_HEADS = frozenset(h for h in HEADS if h.startswith('ridge_l'))
 CFG_KEYS = ('featset', 'transform', 'k', 'init', 'n_init', 'algorithm', 'sampling')
 BASE = dict(init='k-means++', n_init=1, algorithm='lloyd', sampling='all')
+PROCESS = psutil.Process()
 
 # ====================================================== the sklearn engine
 ENGINE = 'sklearn'
@@ -322,7 +327,7 @@ def net_geometry(n, s, d, x, y, man):
 
 
 def netlog(y):
-    return np.log(1e-4 + y) + 7.6      # data_graph.py's n_net_delays_log
+    return np.log(1e-4 + y) + 7.6      # models/data_graph.py's n_net_delays_log
 
 
 def netlog_inv(t):
@@ -382,7 +387,7 @@ class NetDelayTask:
         return cols
 
     def allpin_r2(self, block, tf, pf):
-        """R^2 over every pin, as train_gnn.py:test_netdelay computes it: the
+        """R^2 over every pin, as models.train_timing_gcn:test_netdelay computes it: the
         pins no net arc lands on (drivers, primary inputs) carry the label of a
         zero delay, which their is_fanout bit predicts exactly."""
         n_other = 4 * (block['n_nodes'] - len(tf) // 4)
@@ -421,14 +426,13 @@ def f1_from_cm(cm):
     """(accuracy, macro F1, weighted F1, (precision, recall, f1) per class)
     of a confusion matrix.  sklearn.metrics scores its cells as (true,
     predicted) samples weighted by their counts, so per-design matrices can
-    be summed and scored once; empty cells are left out, so the macro mean is
-    over the classes present in truth or prediction, as f1_score averages."""
+    be summed and scored once. Macro F1 always includes all five classes."""
     t, p = np.divmod(np.arange(N_CLASSES ** 2), N_CLASSES)
     w = np.asarray(cm).ravel()
     t, p, w = t[w > 0], p[w > 0], w[w > 0]
     return (accuracy_score(t, p, sample_weight=w),
-            f1_score(t, p, average='macro', sample_weight=w, zero_division=0),
-            f1_score(t, p, average='weighted', sample_weight=w, zero_division=0),
+            f1_score(t, p, labels=CLS, average='macro', sample_weight=w, zero_division=0),
+            f1_score(t, p, labels=CLS, average='weighted', sample_weight=w, zero_division=0),
             precision_recall_fscore_support(t, p, labels=CLS, sample_weight=w, zero_division=0)[:3])
 
 
@@ -442,7 +446,7 @@ def design_scores(task, block, y_ns, p_ns, c_true, c_pred):
     tf = task.eval(y_ns).reshape(-1).astype(np.float64)
     pf = task.eval(p_ns).reshape(-1).astype(np.float64)
     rec['r2'] = r2_score(tf, pf)
-    # train_gnn.py's argument order, kept upstream to reproduce the paper (issue #7)
+    # The training module's argument order, kept upstream to reproduce the paper (issue #7)
     rec['r2_paper'] = r2_score(pf, tf)
     rec['mse'] = float(((tf - pf) ** 2).mean())
     rec['mae_ns'] = float(np.abs(p_ns - y_ns).mean())
@@ -485,6 +489,11 @@ class Score:
             if 'r2_allpin' in self.per[0]:
                 out['r2_allpin'] = float(np.mean([r['r2_allpin'] for r in self.per]))
         return out
+
+
+def rss_mb():
+    """Return the current process resident set size in MiB."""
+    return PROCESS.memory_info().rss / (1024 ** 2)
 
 
 def majority(lab, k, cls):
@@ -649,6 +658,8 @@ class Runner:
         """Fit one clustering configuration on fit_designs and score every
         head on each named design set.  Returns ({(set, head): Score}, info)."""
         task = self.task
+        model_fit_started = time.perf_counter()
+        rss_before_fit_mb = rss_mb()
         X, Y, offs = self.stack(fit_designs, cfg['featset'], cfg['sampling'])
         prep = Prep(task, cfg['featset'], cfg['transform']).fit(X)
         Xs = prep(X)
@@ -667,12 +678,19 @@ class Runner:
             T = fwd(Y)
             heads[sp] = (Heads(C, Xs, nn, T),(float(T.min()), float(T.max())))
         vote = majority(lab, len(C), self.classes(Y))
+        model_fit_seconds = time.perf_counter() - model_fit_started
+        rss_after_fit_mb = rss_mb()
+        info.update(model_fit_s=model_fit_seconds,
+                    rss_before_fit_mb=rss_before_fit_mb,
+                    rss_after_fit_mb=rss_after_fit_mb)
         if keep:
             info.update(prep=prep, centers=C, lab_fit=lab, Y_fit=Y, vote=vote)
         reuse = cfg['sampling'] == 'all'
         scores, kept = {}, {}
+        inference_seconds = {st: 0.0 for st in sets}
         for st, designs in sets.items():
             for d in designs:
+                predict_started = time.perf_counter()
                 if reuse and d in offs:
                     lo, hi = offs[d]
                     Xd, Yd, nnd = Xs[lo:hi], Y[lo:hi], (nn[0][lo:hi], nn[1][lo:hi])
@@ -683,11 +701,15 @@ class Runner:
                 block = self.data[d]
                 c_true = self.classes(Yd)
                 preds = self.predict_heads(heads, Xd, nnd)
+                predict_seconds = time.perf_counter() - predict_started
+                inference_seconds[st] += predict_seconds
                 for h, P in preds.items():
                     rec, cm, sums = design_scores(task, block, Yd, P, c_true, self.classes(P))
+                    rec['inference_s'] = predict_seconds
                     scores.setdefault((st, h), Score()).add(d, rec, cm, sums)
                 c_vote = vote[nnd[0][:, 0]]
                 rec, cm, _ = design_scores(task, block, Yd, None, c_true, c_vote)
+                rec['inference_s'] = predict_seconds
                 scores.setdefault((st, 'vote'), Score()).add(d, rec, cm, None)
                 if keep and st == 'test':
                     k_ = kept.setdefault(st, {'y': [], 'pred': {}, 'vote': [], 'lab': [], 'xy': []})
@@ -702,6 +724,8 @@ class Runner:
                                  'lab': np.concatenate(v['lab']), 'xy': np.concatenate(v['xy']),
                                  'pred': {h: np.concatenate(p) for h, p in v['pred'].items()}}
                             for st, v in kept.items()}
+        info.update(inference_s_by_set=inference_seconds,
+                    rss_after_inference_mb=rss_mb())
         return scores, info
 
     # ------------------------------------------------ one configuration
@@ -729,24 +753,32 @@ class Runner:
                     row['{}_{}'.format(st, m)] = v
                 for rec in scores[(st, h)].per:
                     self.per_design.append(dict(variant=vid, set=st, head=h, **rec))
-            row.update(fit_s=info['fit_s'], n_iter=info['n_iter'], inertia=info['inertia'],
+            row.update(fit_s=info['fit_s'], model_fit_s=info['model_fit_s'],
+                       inference_s=info['inference_s_by_set'].get('test', 0.0),
+                       rss_before_fit_mb=info['rss_before_fit_mb'],
+                       rss_after_fit_mb=info['rss_after_fit_mb'],
+                       rss_after_inference_mb=info['rss_after_inference_mb'],
+                       n_iter=info['n_iter'], inertia=info['inertia'],
                        n_fit=info['n_fit'], eval_s=eval_s)
             self.rows.append(row)
         self.done[name] = vid
         self.flush()
         mine = [r for r in self.rows if r['variant'] == vid and r['head'] != 'vote']
-        b = max(mine, key=lambda r: r['val_r2'])
-        log('[{:3}] {:8} {:48} val R2 {:.4f}  test R2 {:.4f}  ({:18}) trad val {:.4f}  '
-            'all {:5.0f}s fit {:5.1f}s it {:3}  [{:.0f} min]'.format(
+        primary = [r for r in mine if r['head_base'] in LOCAL_RIDGE_HEADS]
+        b = max(primary, key=lambda r: r['val_r2'])
+        log('[{:3}] {:8} {:48} ridge val R2 {:.4f}  test R2 {:.4f}  ({:18}) trad val {:.4f}  '
+            'eval {:5.0f}s fit {:5.1f}s it {:3}  [{:.0f} min]'.format(
                 vid, stage, name, b['val_r2'], b['test_r2'], b['head'],
                 max(r['val_r2'] for r in mine if r['head_base'] == 'mean'),
                 eval_s, info['fit_s'], info['n_iter'], (time.time() - self.t0) / 60))
         return vid
 
     def best(self, heads=None, rows=None):
+        if heads is None:
+            heads = LOCAL_RIDGE_HEADS
         reg = [r for r in rows or self.rows
                if r['head'] != 'vote' and r['stage'] != 'k5'
-               and (heads is None or r['head_base'] in heads)]
+               and r['head_base'] in heads]
         return max(reg, key=lambda r: r['val_r2'])
 
     def search(self):
@@ -757,7 +789,7 @@ class Runner:
                 self.run_cfg(dict(BASE, featset=fs, transform=tf, k=k1), 'screen')
         pairs = {}
         for r in self.rows:
-            if r['head'] != 'vote':
+            if r['head_base'] in LOCAL_RIDGE_HEADS:
                 key = (r['featset'], r['transform'])
                 pairs[key] = max(pairs.get(key, -np.inf), r['val_r2'])
         for fs, tf in sorted(pairs, key=pairs.get, reverse=True)[:2]:
@@ -817,7 +849,8 @@ class Runner:
         sel = self.best()
         trad = self.best(heads={'mean'})
         cfg = {k: sel[k] for k in CFG_KEYS}
-        log('selected (best validation R2): variant {} {} head {}'.format(sel['variant'], cfg_name(cfg), sel['head']))
+        log('selected (best local-ridge validation R2): variant {} {} head {}'.format(
+            sel['variant'], cfg_name(cfg), sel['head']))
         hist = []
         _, info = self.fit_eval(cfg, self.train, {'test': self.test},
                                 history=self.tracker(cfg, sel['head'], hist), keep=True)
@@ -874,7 +907,7 @@ class Runner:
             classes=[dict(cls=names[i], edge_low_ns=float(([0] + list(self.edges))[i]))
                      for i in range(N_CLASSES)],
             class_edges_ns=[float(e) for e in self.edges],
-            selection_rule='highest mean per-design R2 on the validation designs of the split (paths.SPLITS)',
+            selection_rule='highest mean per-design validation R2 among local ridge heads on the paths.SPLITS validation designs',
             selected=sel, best_traditional_mean_head=trad, selected_cfg=cfg,
             plot_heads=heads, history_run=info['best_run'],
             n_variants=len(self.done), n_rows=len(self.rows),
@@ -1170,4 +1203,4 @@ def main(task, script):
 
 
 if __name__ == '__main__':
-    main(NetDelayTask(), os.path.splitext(os.path.basename(__file__))[0])   # results/<this file's name>/
+    main(NetDelayTask(), 'k_means_net_delay')  # preserve the established results directory name

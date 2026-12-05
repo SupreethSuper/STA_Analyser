@@ -9,15 +9,15 @@ are written to paths.GRAPH_DIR/<design>.graph.bin.
 
 Run with the project venv (DGL needs python <= 3.12):
 
-    ../.venv312/Scripts/python.exe make_dataset.py --all          # benchmarks + every hardened GPU block
-    ../.venv312/Scripts/python.exe make_dataset.py --benchmarks   # only the 21 benchmarks
-    ../.venv312/Scripts/python.exe make_dataset.py --gpus         # only the hardened GPU blocks
-    ../.venv312/Scripts/python.exe make_dataset.py spm tinygpu_top  # named designs
-    ../.venv312/Scripts/python.exe make_dataset.py --dir some/other/hardened_dir
+    ../.venv312/Scripts/python.exe -m preprocessing.make_dataset --all
+    ../.venv312/Scripts/python.exe -m preprocessing.make_dataset --benchmarks
+    ../.venv312/Scripts/python.exe -m preprocessing.make_dataset --gpus
+    ../.venv312/Scripts/python.exe -m preprocessing.make_dataset spm tinygpu_top
+    ../.venv312/Scripts/python.exe -m preprocessing.make_dataset --dir some/other/hardened_dir
 
 A graph newer than all of its design's source files is skipped unless --force.
 
-Feature layout (see the Dataset repo's `8_rat` docs and model.py):
+Feature layout (see the Dataset repo's `8_rat` docs and `models/timing_gcn.py`):
 
   ndata
     nf                 10  [is_primary_IO, is_fanout,
@@ -39,7 +39,7 @@ corner, L the ss/-max corner.  The SDF triple order is (rise min::max)
 The 512-wide cell feature nests as
     for corner in (E, L): for kind in (cell_rise, cell_fall,
                                        rise_transition, fall_transition)
-which is what model.py reshapes to (n_edges, 2*4, 49).
+which is what `models/timing_gcn.py` reshapes to (n_edges, 2*4, 49).
 """
 import argparse
 import json
@@ -52,11 +52,11 @@ import numpy as np
 import torch
 import dgl
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import paths
-import build_graph as bg
-import sta_ref
-from liberty_lut import build_cache, LUT_SZ
+from preprocessing import build_graph as bg
+from preprocessing import sta_ref
+from preprocessing.liberty_lut import build_cache, LUT_SZ
 
 CORNERS = ('E', 'L')
 KINDS = ('cell_rise', 'cell_fall', 'rise_transition', 'fall_transition')
@@ -290,7 +290,7 @@ def main():
             for i in infos:
                 f.write(json.dumps(i, default=float) + '\n')
     if bad:
-        print('WARNING odd level count (model.py asserts even):', bad)
+        print('WARNING odd level count (models/timing_gcn.py asserts even):', bad)
     if failed:
         print('FAILED:', failed)
         return 1
