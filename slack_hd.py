@@ -7,7 +7,8 @@ same five equal-frequency delay classes C1..C5, whose cut points come from the
 training designs only.
 
 History.  This script started as ODHD, a one-class model: one prototype (the
-sign of the bundled C1 encodings), with "similarity < R" read as a violation.
+sign of the bundled C1 encodings), with "similarity < R" treated as a
+non-C1 prediction.  That was a delay-class proxy, not a timing violation.
 On the bench split that reached only 72% / 58% macro F1 (net / cell).  A
 single similarity to C1 cannot separate five classes, and its ID x LEVEL
 encoding gave every feature the same weight.  It is now a multi-class HD model:
@@ -27,7 +28,8 @@ How it works
      descent (Adam) on the cross-entropy of scale * cosine(H, P_k), where the
      scale is also learned.
   4. Predict.  Class = the most similar class hypervector (cosine).
-     Violation = predicted class is not C1 (the violation_* columns).
+     non-C1 = predicted delay class is not C1 (non_c1_* metrics). This is
+     not a timing-violation metric; a violation requires actual slack < 0.
   gamma and MI weighting are chosen by mean per-design macro F1 on the
   validation designs, the same selection rule as the tree and forest.  The
   test designs are only scored.
@@ -36,7 +38,7 @@ Outputs, results/slack_hd_approach<A>/{net_delay,cell_delay}/:
   metrics.csv (test designs + POOLED), val_metrics.csv (validation + POOLED),
   tuning.csv, pooled_predictions.csv (+ similarity to every class),
   metadata.json, confusion_matrix.png, design_macro_f1.png,
-  similarity_by_class.png (C1 similarity margin; < 0 means violation)
+  similarity_by_class.png (C1 vs non-C1 similarity margin)
 
     ../.venv312/Scripts/python.exe slack_hd.py                 # paths.APPROACH
     ../.venv312/Scripts/python.exe slack_hd.py --approach 2
@@ -228,20 +230,20 @@ def _classes(delay, edges):
     return np.digitize(delay, edges).astype(np.int8)
 
 
-def _violation(y_true, y_pred):
-    """Binary 'predicted class is not C1 -> violation' against 'true class is not C1'."""
+def _non_c1_metrics(y_true, y_pred):
+    """Score the binary C1 versus non-C1 delay-class distinction."""
     t, p = y_true != 0, y_pred != 0
     tp = int((t & p).sum())
     prec = tp / p.sum() if p.sum() else 0.0
     rec = tp / t.sum() if t.sum() else 0.0
-    return dict(violation_accuracy=float((t == p).mean()) if len(t) else 0.0,
-                violation_f1=float(2 * prec * rec / (prec + rec)) if prec + rec else 0.0)
+    return dict(non_c1_accuracy=float((t == p).mean()) if len(t) else 0.0,
+                non_c1_f1=float(2 * prec * rec / (prec + rec)) if prec + rec else 0.0)
 
 
-def _row(design, cm, model, val_score, feature_set, train_designs, edges, viol):
+def _row(design, cm, model, val_score, feature_set, train_designs, edges, non_c1):
     row = dt._metrics_row(design, cm, model.params, val_score, feature_set, train_designs, edges)
     row["model_params"] = row.pop("tree_params")
-    row.update(viol)
+    row.update(non_c1)
     return row
 
 
@@ -265,17 +267,19 @@ def tune(train, val, edges, grid, train_cfg, task_key, names, log=print):
     for cfg in grid:
         t0 = time.time()
         model = MultiClassHD(**cfg, **train_cfg).fit(task_key, names, X_fit, y_fit)
-        scores, viols = [], []
+        scores, non_c1_accuracies = [], []
         for d, (Xv, yv) in vcap.items():
             pred = model.predict(model.similarity(Xv))
             m, _ = dt.evaluate(yv, pred)
             scores.append(m["macro_f1"])
-            viols.append(_violation(yv, pred)["violation_accuracy"])
+            non_c1_accuracies.append(_non_c1_metrics(yv, pred)["non_c1_accuracy"])
         score = float(np.mean(scores))
-        rows.append(dict(model.params, val_macro_f1=score, val_violation_accuracy=float(np.mean(viols)),
+        rows.append(dict(model.params, val_macro_f1=score,
+                         val_non_c1_accuracy=float(np.mean(non_c1_accuracies)),
                          seconds=round(time.time() - t0, 1)))
-        log("  gamma={gamma:<5} MI={mi!s:<5} D={d:<6} validation macro F1 {s:.4f}  violation acc {v:.4f}  "
-            "({t:.0f}s)".format(d=train_cfg["dim"], s=score, v=np.mean(viols), t=time.time() - t0, **cfg))
+        log("  gamma={gamma:<5} MI={mi!s:<5} D={d:<6} validation macro F1 {s:.4f}  non-C1 acc {v:.4f}  "
+            "({t:.0f}s)".format(d=train_cfg["dim"], s=score, v=np.mean(non_c1_accuracies),
+                                t=time.time() - t0, **cfg))
         if score > best_score:
             best, best_score = cfg, score
     return best, best_score, rows
@@ -324,7 +328,8 @@ def run_task(folder, task, engine, feature_set, train_designs, val_designs, test
             pred = model.predict(sim)
             m, cm = dt.evaluate(y, pred)
             pooled += cm
-            rows.append(_row(d, cm, model, val_score, feature_set, train_designs, edges, _violation(y, pred)))
+            rows.append(_row(d, cm, model, val_score, feature_set, train_designs, edges,
+                             _non_c1_metrics(y, pred)))
             yt_all.append(y)
             yp_all.append(pred)
             if pred_path is not None:
@@ -342,12 +347,12 @@ def run_task(folder, task, engine, feature_set, train_designs, val_designs, test
             log("  {} {:24} n={:>9,} accuracy={:.4f} macro_f1={:.4f}".format(
                 label, d, m["n_samples"], m["accuracy"], m["macro_f1"]))
         design_rows = list(rows)
-        viol = _violation(np.concatenate(yt_all), np.concatenate(yp_all))
-        rows.append(_row("POOLED", pooled, model, val_score, feature_set, train_designs, edges, viol))
+        non_c1 = _non_c1_metrics(np.concatenate(yt_all), np.concatenate(yp_all))
+        rows.append(_row("POOLED", pooled, model, val_score, feature_set, train_designs, edges, non_c1))
         pm = dt._metrics_from_confusion(pooled)
-        log("  {} POOLED                   n={:>9,} accuracy={:.4f} macro_f1={:.4f}  violation acc {:.4f}  "
-            "violation F1 {:.4f}".format(label, pm["n_samples"], pm["accuracy"], pm["macro_f1"],
-                                          viol["violation_accuracy"], viol["violation_f1"]))
+        log("  {} POOLED                   n={:>9,} accuracy={:.4f} macro_f1={:.4f}  non-C1 acc {:.4f}  "
+            "non-C1 F1 {:.4f}".format(label, pm["n_samples"], pm["accuracy"], pm["macro_f1"],
+                                      non_c1["non_c1_accuracy"], non_c1["non_c1_f1"]))
         return rows, design_rows, pooled, margins, trues
 
     log("{}: validation designs".format(task.title))
@@ -367,11 +372,13 @@ def run_task(folder, task, engine, feature_set, train_designs, val_designs, test
                 mi_weights={n: round(float(w), 4) for n, w in zip(model.prep.feature_names, model.prep.weights)},
                 selected=best, final_training=final_cfg, tuning_training=tune_cfg, seed=seed,
                 similarity_scale=model.scale, class_edges_ns=edges.tolist(),
-                prediction="class = argmax cosine(H, P_k); violation = predicted class is not C1",
+                prediction=("class = argmax cosine(H, P_k); non-C1 = predicted delay class is not C1; "
+                            "this is not a timing violation"),
+                timing_violation_definition="actual slack < 0; not computed because slack labels are unavailable",
                 train_designs=train_designs, val_designs=val_designs, test_designs=test_designs,
                 selection_rule="highest mean per-design macro F1 on the validation designs (paths.SPLITS)",
                 val_macro_f1=val_score, tune_cap_per_design=TUNE_CAP, fit_cap_per_design=FIT_CAP,
-                test_pooled_violation={k: test_rows[-1][k] for k in ("violation_accuracy", "violation_f1")})
+                test_pooled_non_c1={k: test_rows[-1][k] for k in ("non_c1_accuracy", "non_c1_f1")})
     (out / "metadata.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
     _plots(out, pooled, val_design_rows, test_design_rows, np.concatenate(margins), np.concatenate(trues))
 
@@ -412,11 +419,12 @@ def _plots(out, pooled, val_rows, test_rows, margin, y):
         if (y == c).any():
             ax.hist(margin[y == c], bins=bins, histtype="step", linewidth=1.3, label="true " + CLASS_LABELS[c])
     ax.axvline(0.0, color="black", linewidth=0.9)
-    ax.text(0.0, ax.get_ylim()[1] * 0.95, "<- violation | C1 -> ", fontsize=7, va="top", ha="center",
+    ax.text(0.0, ax.get_ylim()[1] * 0.95, "<- predicted non-C1 | predicted C1 -> ",
+            fontsize=7, va="top", ha="center",
             backgroundcolor="white")
     ax.set_xlabel("C1 similarity margin = sim(C1) - max sim(C2..C5)")
     ax.set_ylabel("test samples")
-    ax.set_title("Multi-class HD: C1 margin by true class (margin < 0 -> violation)")
+    ax.set_title("Multi-class HD: C1 vs non-C1 margin by true class (negative -> non-C1)")
     ax.legend(fontsize=7)
     fig.savefig(out / "similarity_by_class.png", dpi=200, bbox_inches="tight")
     plt.close(fig)

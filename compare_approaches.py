@@ -11,7 +11,7 @@ the GNN gets --gnn-epochs (default 200) with validation every
 
 Verdict: one vote per test metric below for the approach that scores higher
 (an exact tie or a metric missing from either approach gives no vote).  Most
-votes wins; a tie goes to the higher GNN arrival-time R^2.
+votes wins; a tie goes to the higher GNN cone-relative arrival-time R^2.
 
     gnn          test_at_r2, test_net_r2
     kmeans_net   test_r2          kmeans_cell  test_r2
@@ -25,7 +25,8 @@ gives models that generalise better to the GPUs left out, not that one test
 set is easier.
 
 Outputs: results/approach_comparison/comparison.csv (every val/test metric,
-side by side) and verdict.json.
+including the HD classifier's non-C1 delay-class metrics, side by side) and
+verdict.json.
 """
 import argparse
 import csv

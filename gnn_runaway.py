@@ -1,7 +1,8 @@
 """Test the best saved TimingGCN model without training any further.
 
 Picks up where train_gnn.py left off: loads checkpoints/best.pth (the epoch
-with the lowest validation propagated arrival-time loss so far), evaluates it
+with the lowest validation propagated n_atslew loss so far: cone-relative
+arrival plus transformed slew), evaluates it
 on the train / val / test designs of the active split, and writes the results.
 Safe to run while train_gnn.py is still training: the checkpoint is read into
 memory in one go, and every output gets a `runaway_` prefix so nothing that

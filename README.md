@@ -38,8 +38,8 @@ appear two or more times. Use the `git diff` command above if you need the exact
 |---|---|---|
 | `APPROACH` changed from `"1"` to `"bench"` in `paths.py` | Every model and `run_pipeline.py` now uses the benchmark-only split unless you pass `--approach` or set `$STA_APPROACH`. | **Do not run `compare_approaches.py --apply`** and do not run the `compare` stage of `run_all_linux.sh` (it calls `compare_approaches.py --apply`). Both overwrite the `APPROACH` line. |
 | Only `netlists/` and `TimingPredict/` are required siblings | `import paths` no longer stops when a GPU repo is missing. `python paths.py` lists the GPU repos as `present` / `absent (optional, unused)`. | Nothing. Approaches `"1"` and `"2"` still exist, but they need the hardened GPU blocks. |
-| HD violation rule | It used to be "similarity to the C1 prototype < R1". It is now "**predicted class ≠ C1**". | Recompute any violation numbers you got from the old model. |
-| HD output schema (`results/slack_hd_approach<A>/{net_delay,cell_delay}/`) | `metrics.csv`: the `R1`..`R4` columns are gone. `metadata.json`: `R` / `R_meaning` are gone; new keys are `extras`, `mi_weights`, `final_training`, `tuning_training`, `similarity_scale` and `prediction`. `pooled_predictions.csv`: new columns `sim_C1`..`sim_C5`, and `similarity` now means the similarity to the *predicted* class. `tuning.csv`: the columns are now `gamma, mi, dim, epochs, lr, cosine, val_macro_f1, val_violation_accuracy, seconds`. `similarity_by_class.png` now plots the C1 margin, with the threshold at 0. | Scripts that read the old columns must be updated. Results from old slack_hd runs can't be compared with new ones. |
+| HD non-C1 metrics | `non_c1_accuracy` and `non_c1_f1` score predicted delay class ≠ C1 against true delay class ≠ C1. They are class-derived metrics, **not timing violations**. | A true timing violation is `slack < 0`; these datasets do not provide actual slack labels, so no timing-violation scores are reported. |
+| HD output schema (`results/slack_hd_approach<A>/{net_delay,cell_delay}/`) | `metrics.csv` and `val_metrics.csv` include `non_c1_accuracy` / `non_c1_f1`; `metadata.json` records `test_pooled_non_c1` and states that slack-based violation metrics are unavailable. The `R1`..`R4`, `R` and `R_meaning` fields are gone. `pooled_predictions.csv` has `sim_C1`..`sim_C5`, and `similarity` means similarity to the *predicted* class. `tuning.csv` includes `val_non_c1_accuracy`. `similarity_by_class.png` plots the C1-vs-non-C1 margin, with the classification boundary at 0. | Scripts that read the old columns must be updated. Results from old slack_hd runs can't be compared with new ones. |
 | Names kept on purpose | The pipeline key is still `odhd` (`run_pipeline.py`, `compare_approaches.py`), and the results folder is still `slack_hd_approach<A>`, even though the model is no longer ODHD. | Don't rename them without updating `run_pipeline.py`'s `MODELS` / `EXPECTED`. |
 | Automatic venv switch | `train_gnn.py` and `gnn_runaway.py` call `paths.ensure_venv('dgl')` at import time. If DGL is missing, they re-run the same command with `../.venv312` (Windows) or `../.venv312_linux` (Linux) and exit with its return code. | `python train_gnn.py` now works from the system Python. If no venv exists, you get a clear error instead of an `ImportError`. |
 
@@ -61,7 +61,7 @@ appear two or more times. Use the `git diff` command above if you need the exact
 | Encode | Bipolar ID × LEVEL hypervectors, `sign(sum_f ID_f * LEVEL_f[q_f])` | Random Fourier features: `H = cos(X W + b)`, W ~ N(0, γ²), b ~ U(0, 2π), L2-normalised |
 | Learn | One prototype = sign of the bundled C1 (or C1+C2) encodings | Five class hypervectors, initialised by bundling each class, then refined by Adam on the cross-entropy of `scale · cosine(H, P_k)`. The scale is learned too. |
 | Predict | Thresholds R1 > R2 > R3 > R4 on the similarity give C1..C5 | `argmax_k cosine(H, P_k)` |
-| Violation | similarity < R1 | predicted class ≠ C1 |
+| non-C1 | similarity < R1 | predicted class ≠ C1 (delay-class proxy, not a timing violation) |
 | Tuning grid | 18 candidates: D ∈ {2000, 5000, 10000} × L ∈ {16, 32, 64} × normal ∈ {C1, C1+C2} | 6 per task: γ (3 values, see `GAMMAS`) × MI on/off. Each is trained at D=4000 for 8 epochs, lr 1e-3. |
 | Final fit | The selected config on up to 40k rows per design | The selected config refitted at D=10000 for 20 epochs, lr 2e-3 with a cosine schedule, on up to 40k rows per design |
 | `--quick` | 2 fixed candidates | 2 candidates, D=2000, 3 epochs |
@@ -90,12 +90,14 @@ The selection rule is unchanged: the best mean per-design macro F1 on the valida
   - `run_task(..., grid, seed, log)` → `run_task(..., quick=False, seed, log)`; the grid is now built inside
   - `_plots(out, pooled, val_rows, test_rows, sim, y, R)` → `_plots(out, pooled, val_rows, test_rows, margin, y)`
   - `_row` now reads `model.params` instead of `model.cfg`
-- The training log now prints per-epoch loss / train accuracy and the validation violation
+- The training log now prints per-epoch loss / train accuracy and the validation non-C1
   accuracy for every candidate.
 
-**Results on `bench`** (POOLED row of `results/slack_hd_approachbench/<task>/metrics.csv`, 7 test designs)
+**Historical results on `bench`** (the values below were reported as violation scores by the
+older code; they are C1-vs-non-C1 delay-class scores, not slack-derived timing-violation metrics.
+POOLED row of `results/slack_hd_approachbench/<task>/metrics.csv`, 7 test designs.)
 
-| Task | Selected | Accuracy | Macro F1 | Violation accuracy | Violation F1 |
+| Task | Selected | Accuracy | Macro F1 | Non-C1 accuracy | Non-C1 F1 |
 |---|---|---|---|---|---|
 | net delay | γ = 1.0, MI on | 0.816 | 0.817 | 0.950 | 0.968 |
 | cell delay | γ = 0.64, MI on | 0.855 | 0.852 | 0.963 | 0.976 |
@@ -103,6 +105,13 @@ The selection rule is unchanged: the best mean per-design macro F1 on the valida
 ### `gnn_runaway.py`: new (137 lines)
 
 Tests a saved TimingGCN checkpoint without training any further.
+
+**GNN target.** The arrival-time channels are cone-relative propagated arrivals:
+primary inputs and sequential outputs start at zero, with no clock-network latency,
+SDC input delays, or required times. The per-design `at_r2` / `at_mse` metrics use
+the four arrival-time channels only; they are not absolute STA arrival or slack
+metrics. The GNN training and best-checkpoint validation loss use all eight
+`n_atslew` channels: those four arrivals plus four transformed slew channels.
 
 ```
 ../.venv312/Scripts/python.exe gnn_runaway.py                  # checkpoints/best.pth of paths.APPROACH
@@ -113,7 +122,7 @@ Tests a saved TimingGCN checkpoint without training any further.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--approach` | `paths.APPROACH` / `$STA_APPROACH` | split to evaluate |
-| `--which` | `best` | `best` (lowest val propagated-AT loss) or `last` |
+| `--which` | `best` | `best` (lowest validation propagated `n_atslew` loss) or `last` |
 | `--ckpt` | – | explicit checkpoint file; overrides `--which` |
 | `--out` | `paths.gnn_results_dir()` | results folder |
 | `--resident` | all | keep at most N graphs in RAM; the rest reload from disk |

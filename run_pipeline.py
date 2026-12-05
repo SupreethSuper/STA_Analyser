@@ -15,6 +15,8 @@ Models (each runs in its own process, with this interpreter):
 Everything goes to results/pipeline_approach<A>[_ep<N>]/<model>/ (paths.RESULTS_DIR),
 plus pipeline_summary.json / .csv with the headline validation and test
 metrics of each model, and a check that every expected output file exists.
+For the HD classifier (legacy pipeline key `odhd`), non_c1 metrics are
+delay-class C1-vs-rest scores, not slack-derived timing-violation scores.
 """
 import argparse
 import csv
@@ -101,7 +103,11 @@ def _mean_design_f1(path):
 
 
 def _pooled_f1(path):
-    rows = [float(r['macro_f1']) for r in _csv(path) if r['design'] == 'POOLED']
+    return _pooled_metric(path, 'macro_f1')
+
+
+def _pooled_metric(path, metric):
+    rows = [float(r[metric]) for r in _csv(path) if r['design'] == 'POOLED']
     return sum(rows) / len(rows) if rows else float('nan')
 
 
@@ -126,6 +132,11 @@ def headline(model, out):
             m['{}_val_macro_f1'.format(task)] = _mean_design_f1(out / task / 'val_metrics.csv')
             m['{}_test_macro_f1'.format(task)] = _mean_design_f1(out / task / 'metrics.csv')
             m['{}_test_pooled_macro_f1'.format(task)] = _pooled_f1(out / task / 'metrics.csv')
+            if model == 'odhd':
+                for split, filename in (('val', 'val_metrics.csv'), ('test', 'metrics.csv')):
+                    metric_path = out / task / filename
+                    for metric in ('non_c1_accuracy', 'non_c1_f1'):
+                        m['{}_{}_{}'.format(task, split, metric)] = _pooled_metric(metric_path, metric)
     return m
 
 
