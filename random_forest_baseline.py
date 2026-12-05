@@ -1,24 +1,26 @@
 """Random Forest baseline for pre-routing net- and cell-delay classes.
 
-This script deliberately reuses the feature extractors and the fixed circuit
-split already used by the K-means scripts.  It predicts one of five delay
-classes.  Each cross-validation fold computes its class boundaries from its
-fit designs only; the final model uses quintiles computed from all 14 training
-designs.  The seven held-out designs are never used for tuning.
+This script deliberately reuses the feature extractors of the K-means
+scripts, and the train / validation / test design split from paths.py
+(--approach; benchmarks + hardened GPU blocks).  It predicts one of five
+delay classes, where the class boundaries are quintiles computed from the
+training designs only.  The test designs are never used for tuning.
 
-The model-selection score is mean per-design macro F1 from three-fold,
-design-grouped cross-validation.  The final configuration is rerun with
-multiple random seeds and reported as mean +/- standard deviation.
+The model-selection score is mean per-design macro F1 on the validation
+designs.  The final configuration is rerun with multiple random seeds and
+reported as mean +/- standard deviation on the test designs (metrics.csv) and
+the validation designs (val_metrics.csv).
 
 Examples
 --------
 Small end-to-end check (recommended first command):
 
-    python random_forest_baseline.py --quick --task net --seeds 42
+    ../.venv312/Scripts/python.exe random_forest_baseline.py --quick --task net --seeds 42
 
-Full experiment required for the report:
+Full experiment on the active approach (paths.APPROACH), or a chosen one:
 
-    python random_forest_baseline.py --task both --seeds 0 1 2 3 4 5 6
+    ../.venv312/Scripts/python.exe random_forest_baseline.py --task both --seeds 0 1 2 3 4 5 6
+    ../.venv312/Scripts/python.exe random_forest_baseline.py --approach 2
 """
 
 import argparse
@@ -46,12 +48,11 @@ import paths
 N_CLASSES = 5
 CLASS_IDS = np.arange(N_CLASSES)
 CLASS_LABELS = ["C1", "C2", "C3", "C4", "C5"]
-CV_FOLDS = 3
 SAMPLING_SEED = 42
 DEFAULT_SEEDS = (0, 1, 2, 3, 4, 5, 6)
 PROCESS = psutil.Process()
 
-# These are intentionally modest: model selection happens on the training
+# These are intentionally modest: model selection happens on the validation
 # designs only, while still being practical on a student laptop.
 FULL_CONFIGS = [
     {"max_depth": 12, "min_samples_leaf": 10, "max_features": "sqrt"},
@@ -201,11 +202,6 @@ def _make_forest(config, seed, n_estimators, max_samples, jobs):
     )
 
 
-def _fold_map(designs, full_sizes):
-    by_size = sorted(designs, key=lambda design: -full_sizes[design])
-    return {design: index % CV_FOLDS for index, design in enumerate(by_size)}
-
-
 def _stack_designs(data, designs, class_edges):
     X = np.concatenate([data[design][0] for design in designs], axis=0)
     y = np.concatenate(
@@ -214,50 +210,37 @@ def _stack_designs(data, designs, class_edges):
     return X, y
 
 
-def _tune_forest(data, full_sizes, designs, configs, n_estimators,
-                 max_samples, jobs):
-    """Select settings by design-grouped CV, never by held-out test score."""
-    fold_for = _fold_map(designs, full_sizes)
+def _tune_forest(data, val_data, designs, class_edges, configs,
+                 n_estimators, max_samples, jobs):
+    """Select settings on the validation designs, never by held-out test score."""
     rows = []
     best_config = None
     best_score = -np.inf
+    X_fit, y_fit = _stack_designs(data, designs, class_edges)
     for config_id, config in enumerate(configs):
-        design_scores = []
         started = time.time()
-        for fold in range(CV_FOLDS):
-            fit_designs = [d for d in designs if fold_for[d] != fold]
-            validation_designs = [d for d in designs if fold_for[d] == fold]
-            fit_delays = np.concatenate([data[d][1] for d in fit_designs])
-            fold_edges = np.quantile(
-                fit_delays, np.linspace(0, 1, N_CLASSES + 1)[1:-1]
+        model = _make_forest(config, SAMPLING_SEED, n_estimators, max_samples, jobs)
+        model.fit(X_fit, y_fit)
+        design_scores = []
+        for design, (X_valid, delay_valid) in val_data.items():
+            y_valid = _classes(delay_valid, class_edges)
+            prediction = model.predict(X_valid)
+            cm = confusion_matrix(y_valid, prediction, labels=CLASS_IDS)
+            score = _metrics_from_confusion(cm)["macro_f1"]
+            design_scores.append(score)
+            rows.append(
+                {
+                    "config_id": config_id,
+                    "design": design,
+                    "macro_f1": score,
+                    "params": json.dumps(config, sort_keys=True),
+                }
             )
-            X_fit, y_fit = _stack_designs(data, fit_designs, fold_edges)
-            model = _make_forest(
-                config, SAMPLING_SEED, n_estimators, max_samples, jobs
-            )
-            model.fit(X_fit, y_fit)
-            del X_fit, y_fit
-            for design in validation_designs:
-                X_valid, delay_valid = data[design]
-                y_valid = _classes(delay_valid, fold_edges)
-                prediction = model.predict(X_valid)
-                cm = confusion_matrix(y_valid, prediction, labels=CLASS_IDS)
-                score = _metrics_from_confusion(cm)["macro_f1"]
-                design_scores.append(score)
-                rows.append(
-                    {
-                        "config_id": config_id,
-                        "fold": fold,
-                        "design": design,
-                        "macro_f1": score,
-                        "params": json.dumps(config, sort_keys=True),
-                    }
-                )
-            del model
-            gc.collect()
+        del model
+        gc.collect()
         score = float(np.mean(design_scores))
         print(
-            "CV config {} macro F1={:.4f} time={:.1f}s {}".format(
+            "validation config {} macro F1={:.4f} time={:.1f}s {}".format(
                 config_id, score, time.time() - started, config
             ),
             flush=True,
@@ -265,11 +248,12 @@ def _tune_forest(data, full_sizes, designs, configs, n_estimators,
         if score > best_score:
             best_score = score
             best_config = dict(config)
+    del X_fit, y_fit
     return best_config, best_score, rows
 
 
 def _metric_row(task_name, seed, design, cm, feature_set, config,
-                cv_score, cv_seconds, fit_seconds, predict_seconds,
+                val_score, fit_seconds, predict_seconds,
                 rss_before_fit_mb, rss_after_fit_mb, rss_after_inference_mb):
     metrics = _metrics_from_confusion(cm)
     row = {
@@ -281,8 +265,7 @@ def _metric_row(task_name, seed, design, cm, feature_set, config,
         "macro_f1": metrics["macro_f1"],
         "weighted_f1": metrics["weighted_f1"],
         "feature_set": feature_set,
-        "cv_macro_f1": cv_score,
-        "cv_seconds": cv_seconds,
+        "val_macro_f1": val_score,
         "fit_seconds": fit_seconds,
         "predict_seconds": predict_seconds,
         "rss_before_fit_mb": rss_before_fit_mb,
@@ -300,8 +283,8 @@ def _metric_row(task_name, seed, design, cm, feature_set, config,
 
 def _evaluate_seed(task_name, task, engine, model, seed, test_designs,
                    feature_names, feature_set, class_edges, config,
-                   cv_score, cv_seconds, fit_seconds, rss_before_fit_mb,
-                   rss_after_fit_mb):
+                   val_score, fit_seconds, rss_before_fit_mb,
+                   rss_after_fit_mb, label="test"):
     rows = []
     confusion_rows = []
     pooled_cm = np.zeros((N_CLASSES, N_CLASSES), dtype=np.int64)
@@ -309,31 +292,31 @@ def _evaluate_seed(task_name, task, engine, model, seed, test_designs,
     for design in test_designs:
         X_test, delay_ns = _validated_design(task, engine, design, feature_names)
         y_true = _classes(delay_ns, class_edges)
-        started = time.time()
+        started = time.perf_counter()
         y_pred = model.predict(X_test).astype(np.int8)
-        predict_seconds = time.time() - started
+        predict_seconds = time.perf_counter() - started
         total_predict_seconds += predict_seconds
         rss_after_inference_mb = _rss_mb()
         cm = confusion_matrix(y_true, y_pred, labels=CLASS_IDS)
         pooled_cm += cm
         row = _metric_row(
-            task_name, seed, design, cm, feature_set, config, cv_score,
-            cv_seconds, fit_seconds, predict_seconds, rss_before_fit_mb,
-            rss_after_fit_mb, rss_after_inference_mb,
+            task_name, seed, design, cm, feature_set, config, val_score,
+            fit_seconds, predict_seconds, rss_before_fit_mb, rss_after_fit_mb,
+            rss_after_inference_mb,
         )
         rows.append(row)
         print(
-            "  seed {:>2} {:15} n={:>9,} accuracy={:.4f} macro_f1={:.4f}".format(
-                seed, design, row["n_samples"], row["accuracy"], row["macro_f1"]
+            "  {} seed {:>2} {:24} n={:>9,} accuracy={:.4f} macro_f1={:.4f}".format(
+                label, seed, design, row["n_samples"], row["accuracy"], row["macro_f1"]
             ),
             flush=True,
         )
         del X_test, delay_ns, y_true, y_pred
 
     pooled = _metric_row(
-        task_name, seed, "POOLED", pooled_cm, feature_set, config, cv_score,
-        cv_seconds, fit_seconds, total_predict_seconds, rss_before_fit_mb,
-        rss_after_fit_mb, rss_after_inference_mb,
+        task_name, seed, "POOLED", pooled_cm, feature_set, config, val_score,
+        fit_seconds, total_predict_seconds, rss_before_fit_mb, rss_after_fit_mb,
+        rss_after_inference_mb,
     )
     rows.append(pooled)
     for true_index, true_label in enumerate(CLASS_LABELS):
@@ -348,8 +331,8 @@ def _evaluate_seed(task_name, task, engine, model, seed, test_designs,
                 }
             )
     print(
-        "  seed {:>2} POOLED          n={:>9,} accuracy={:.4f} macro_f1={:.4f}".format(
-            seed, pooled["n_samples"], pooled["accuracy"], pooled["macro_f1"]
+        "  {} seed {:>2} POOLED                   n={:>9,} accuracy={:.4f} macro_f1={:.4f}".format(
+            label, seed, pooled["n_samples"], pooled["accuracy"], pooled["macro_f1"]
         ),
         flush=True,
     )
@@ -428,7 +411,7 @@ def _save_plots(output_dir, task_title, pooled_rows, confusion_matrices,
 def _summary_rows(task_name, pooled_rows):
     rows = []
     for metric in ("accuracy", "macro_f1", "weighted_f1", "fit_seconds",
-                   "predict_seconds", "cv_seconds",
+                   "predict_seconds", "val_macro_f1",
                    "rss_before_fit_mb", "rss_after_fit_mb",
                    "rss_after_inference_mb"):
         values = np.array([row[metric] for row in pooled_rows], dtype=np.float64)
@@ -444,8 +427,8 @@ def _summary_rows(task_name, pooled_rows):
     return rows
 
 
-def run_task(task_name, task, engine, feature_set, train_designs, test_designs,
-             output_root, configs, sample_cap, tune_estimators,
+def run_task(task_name, task, engine, feature_set, train_designs, val_designs,
+             test_designs, output_root, configs, sample_cap, tune_estimators,
              final_estimators, max_samples, jobs, seeds, quick):
     feature_names = list(task.featsets[feature_set])
     output_dir = output_root / task_name
@@ -457,16 +440,22 @@ def run_task(task_name, task, engine, feature_set, train_designs, test_designs,
         task, engine, train_designs, feature_names, sample_cap
     )
     print("Training-derived class boundaries (ns): {}".format(class_edges.tolist()))
-    cv_started = time.perf_counter()
-    best_config, cv_score, cv_rows = _tune_forest(
-        train, full_sizes, train_designs, configs, tune_estimators,
-        max_samples, jobs,
+    print("Loading {} validation designs".format(len(val_designs)), flush=True)
+    val_data = {}
+    for design in val_designs:
+        X, delay_ns = _validated_design(task, engine, design, feature_names)
+        selected = _sample_indices(len(delay_ns), sample_cap, design)
+        val_data[design] = (X[selected], delay_ns[selected])
+        del X, delay_ns
+    best_config, val_score, val_rows = _tune_forest(
+        train, val_data, train_designs, class_edges, configs,
+        tune_estimators, max_samples, jobs,
     )
-    cv_seconds = time.perf_counter() - cv_started
-    _write_csv(output_dir / "cross_validation.csv", cv_rows)
+    del val_data
+    _write_csv(output_dir / "validation_tuning.csv", val_rows)
     print(
-        "Selected by training-only CV: macro F1={:.4f} {}".format(
-            cv_score, best_config
+        "Selected on the validation designs: macro F1={:.4f} {}".format(
+            val_score, best_config
         ),
         flush=True,
     )
@@ -479,15 +468,17 @@ def run_task(task_name, task, engine, feature_set, train_designs, test_designs,
     confusion_matrices = []
     importance_rows = []
     pooled_rows = []
+    val_metric_rows = []
+    val_pooled_rows = []
 
     for seed in seeds:
         model = _make_forest(
             best_config, seed, final_estimators, max_samples, jobs
         )
         rss_before_fit_mb = _rss_mb()
-        started = time.time()
+        started = time.perf_counter()
         model.fit(X_train, y_train)
-        fit_seconds = time.time() - started
+        fit_seconds = time.perf_counter() - started
         rss_after_fit_mb = _rss_mb()
         print(
             "seed {} fitted {:,} samples in {:.1f}s".format(
@@ -495,10 +486,17 @@ def run_task(task_name, task, engine, feature_set, train_designs, test_designs,
             ),
             flush=True,
         )
+        vrows, _, _ = _evaluate_seed(
+            task_name, task, engine, model, seed, val_designs, feature_names,
+            feature_set, class_edges, best_config, val_score, fit_seconds,
+            rss_before_fit_mb, rss_after_fit_mb, label="val",
+        )
+        val_metric_rows.extend(vrows)
+        val_pooled_rows.append(vrows[-1])
         rows, cms, pooled_cm = _evaluate_seed(
             task_name, task, engine, model, seed, test_designs, feature_names,
-            feature_set, class_edges, best_config, cv_score, cv_seconds,
-            fit_seconds, rss_before_fit_mb, rss_after_fit_mb,
+            feature_set, class_edges, best_config, val_score, fit_seconds,
+            rss_before_fit_mb, rss_after_fit_mb,
         )
         metric_rows.extend(rows)
         confusion_rows.extend(cms)
@@ -517,6 +515,8 @@ def run_task(task_name, task, engine, feature_set, train_designs, test_designs,
         gc.collect()
 
     _write_csv(output_dir / "metrics.csv", metric_rows)
+    _write_csv(output_dir / "val_metrics.csv", val_metric_rows)
+    _write_csv(output_dir / "val_summary.csv", _summary_rows(task_name, val_pooled_rows))
     _write_csv(output_dir / "confusion_matrix.csv", confusion_rows)
     _write_csv(output_dir / "feature_importance.csv", importance_rows)
     summary_rows = _summary_rows(task_name, pooled_rows)
@@ -531,14 +531,14 @@ def run_task(task_name, task, engine, feature_set, train_designs, test_designs,
         "feature_set": feature_set,
         "features": feature_names,
         "train_designs": train_designs,
+        "val_designs": val_designs,
         "test_designs": test_designs,
         "full_train_samples": int(sum(full_sizes.values())),
         "fit_train_samples": int(len(y_train)),
         "sample_cap_per_design": sample_cap,
         "class_edges_ns": class_edges.tolist(),
-        "cv_seconds": cv_seconds,
-        "selection_rule": "highest mean per-design macro F1 from 3-fold design-grouped CV on training designs",
-        "cv_macro_f1": cv_score,
+        "selection_rule": "highest mean per-design macro F1 on the validation designs (paths.SPLITS)",
+        "val_macro_f1": val_score,
         "selected_config": best_config,
         "tune_estimators": tune_estimators,
         "final_estimators": final_estimators,
@@ -565,11 +565,12 @@ def main():
     parser = argparse.ArgumentParser(
         description="Random Forest delay-classification baseline"
     )
+    parser.add_argument("--approach", help="split from paths.SPLITS (default paths.APPROACH / $STA_APPROACH)")
     parser.add_argument("--task", choices=("net", "cell", "both"), default="both")
-    parser.add_argument("--quick", action="store_true", help="small 5/2-design smoke test")
+    parser.add_argument("--quick", action="store_true", help="small 4/1/2-design smoke test (= --approach quick)")
     parser.add_argument("--seeds", nargs="+", type=int, help="model random seeds")
     parser.add_argument("--sample-cap", type=int, help="maximum training rows per design")
-    parser.add_argument("--tune-estimators", type=int, help="trees per CV forest")
+    parser.add_argument("--tune-estimators", type=int, help="trees per tuning forest")
     parser.add_argument("--n-estimators", type=int, help="trees per final forest")
     parser.add_argument("--max-samples", type=float, default=0.8,
                         help="bootstrap fraction per tree (default 0.8)")
@@ -584,31 +585,29 @@ def main():
     net_engine = _load_module("random_forest_net_kmeans", net_delay_file)
     cell_module = _load_module("random_forest_cell_kmeans", cell_delay_file)
 
-    if args.quick:
-        train_designs = list(net_engine.QUICK_TRAIN)
-        test_designs = list(net_engine.QUICK_TEST)
+    approach, train_designs, val_designs, test_designs = net_engine.get_split(
+        args.approach, quick=args.quick)
+    quick = args.quick or approach == "quick"
+    print("approach {}: {} train, {} val, {} test designs".format(
+        approach, len(train_designs), len(val_designs), len(test_designs)))
+    if quick:
         configs = QUICK_CONFIGS
         sample_cap = args.sample_cap or 5000
         tune_estimators = args.tune_estimators or 10
         final_estimators = args.n_estimators or 20
         seeds = args.seeds if args.seeds is not None else [42]
     else:
-        train_designs = sorted(net_engine.train_data_keys)
-        test_designs = sorted(net_engine.test_data_keys)
         configs = FULL_CONFIGS
         sample_cap = args.sample_cap or 40000
         tune_estimators = args.tune_estimators or 30
         final_estimators = args.n_estimators or 100
         seeds = args.seeds if args.seeds is not None else list(DEFAULT_SEEDS)
-        if len(train_designs) != 14 or len(test_designs) != 7:
-            raise ValueError("Expected the fixed 14/7 split across 21 designs")
 
     result_dir = Path(paths.paths().dataset_files()[3])
     output_root = (
         Path(args.out)
         if args.out
-        else result_dir / ("random_forest_baseline_quick" if args.quick
-                           else "random_forest_baseline")
+        else result_dir / "random_forest_baseline_approach{}".format(approach)
     )
     output_root.mkdir(parents=True, exist_ok=True)
 
@@ -617,18 +616,18 @@ def main():
         all_summary.extend(
             run_task(
                 "net_delay", net_engine.NetDelayTask(), net_engine, "full",
-                train_designs, test_designs, output_root, configs, sample_cap,
+                train_designs, val_designs, test_designs, output_root, configs, sample_cap,
                 tune_estimators, final_estimators, args.max_samples, args.jobs,
-                seeds, args.quick,
+                seeds, quick,
             )
         )
     if args.task in ("cell", "both"):
         all_summary.extend(
             run_task(
                 "cell_delay", cell_module.CellDelayTask(), cell_module.km,
-                "lut_sta_ctx", train_designs, test_designs, output_root,
+                "lut_sta_ctx", train_designs, val_designs, test_designs, output_root,
                 configs, sample_cap, tune_estimators, final_estimators,
-                args.max_samples, args.jobs, seeds, args.quick,
+                args.max_samples, args.jobs, seeds, quick,
             )
         )
     # Tasks are often run separately on a laptop.  Rebuild the root summary

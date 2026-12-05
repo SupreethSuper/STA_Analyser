@@ -26,12 +26,13 @@ The search, all of it written as data to results/<script>/:
     screen    every feature set x feature transform, at one k
     k_sweep   the two best (feature set, transform) pairs over k
     engine    random init, restarts, mini-batch, design-balanced sampling
-Each configuration is validated by 3-fold leave-designs-out CV on the 14
-training designs, then refit on all 14 and scored on the 7 test designs. The
-local ridge head is the primary prediction method: variants are selected by
-its validation R^2, while other heads remain available for comparison. The
+Each configuration is fit on the training designs and scored on the
+validation and test designs of the split in paths.py (--approach; GPU blocks
+included). Local ridge heads are the primary prediction method and determine
+the selected variant; other heads remain available for comparison. The
 selected variant is refit while tracking train and test error per iteration;
-it gets the plots, confusion matrices and cluster tables.
+it gets the plots, confusion matrices and cluster tables. Test designs never
+influence a choice.
 
 Classes (confusion matrix, F1): 5 equal-frequency bins of the late-corner
 worst delay max(L_rise, L_fall), bin edges from the training designs.  A
@@ -40,15 +41,16 @@ regression head's prediction is binned the same way.
 Run with the project venv; the per-design feature cache needs torch/dgl once,
 after that only numpy, sklearn and matplotlib:
 
-    ..\\TimingPredict\\.venv312\\Scripts\\python.exe k_means_net_delay.py            # full search
-    ..\\TimingPredict\\.venv312\\Scripts\\python.exe k_means_net_delay.py --quick    # 7 small designs, small grid
+    ../.venv312/Scripts/python.exe k_means_net_delay.py                  # paths.APPROACH split
+    ../.venv312/Scripts/python.exe k_means_net_delay.py --approach 2     # another split
+    ../.venv312/Scripts/python.exe k_means_net_delay.py --quick          # 7 small designs, small grid
+    ../.venv312/Scripts/python.exe k_means_net_delay.py --max-iter 3     # every fit capped at 3 iterations
 """
 import argparse
 import csv
 import functools
 import json
 import os
-import random
 import sys
 import time
 from pathlib import Path
@@ -68,26 +70,43 @@ import paths
 # ---- every path is declared in paths.py ----
 dataset_path, cache_path, tee_path, result_path = paths.paths().dataset_files()
 
-sys.path.append(tee_path)   # so `import tee` finds TimingPredict/tee.py
+sys.path.append(tee_path)   # so `import tee` finds tee.py (path from paths.py)
 import tee  # noqa: E402
 
 log = functools.partial(print, flush=True)
 
 # ---------------------------------------------------------------- the split
-# the fixed split of data_graph.py (14 train / 7 test).  Re-derived rather
-# than imported: importing data_graph loads all 21 graphs at once (several
-# GB) and topologically sorts each one.
-random.seed(8026728)
-available_data = 'blabla usb_cdc_core BM64 jpeg_encoder salsa20 usbf_device aes128 wbqspiflash aes192 cic_decimator xtea aes256 des spm y_huff aes_cipher picorv32a synth_ram zipdiv genericfir usb'.split()
-train_data_keys = random.sample(available_data, 14)
-test_data_keys = [k for k in available_data if k not in train_data_keys]
+# train / validation / test design lists come from paths.py (paths.SPLITS):
+# approach '1' or '2' over the benchmarks + hardened GPU blocks, 'bench'
+# (benchmarks only) or 'quick' (7 small benchmarks).
+def _have_data(design):
+    """A design is usable if its graph exists or its features are cached."""
+    if os.path.exists(os.path.join(dataset_path, '{}.graph.bin'.format(design))):
+        return True
+    return os.path.isdir(cache_path) and any(f.startswith(design + '.') for f in os.listdir(cache_path))
 
-# --quick: the 7-design subset of checkpoints/smoke1 (5 train / 2 test)
-QUICK_TRAIN = ['cic_decimator', 'usb', 'usb_cdc_core', 'wbqspiflash', 'zipdiv']
-QUICK_TEST = ['spm', 'xtea']
+
+def get_split(approach=None, quick=False):
+    """(approach, train, val, test) from paths.SPLITS; designs with neither a
+    graph nor cached features (a GPU block that failed to harden) are dropped."""
+    a = paths.active_approach('quick' if quick else approach)
+    out = []
+    for name, ds in zip(('train', 'val', 'test'), paths.get_split(a, require_graphs=False)):
+        miss = [d for d in ds if not _have_data(d)]
+        if miss:
+            log('[split] approach {} {}: no graph/cache for {}, skipped'.format(a, name, ', '.join(miss)))
+        ds = sorted(d for d in ds if d not in miss)
+        if not ds:
+            raise FileNotFoundError(
+                'approach {}: no {} design has a graph yet ({}). The GPU blocks need hardening first '
+                '(harden_all.sh / run_all_linux.sh on Linux, then make_dataset.py --all). Until then use '
+                '--approach bench (21 benchmarks) or --quick.'.format(
+                    a, name, ', '.join(miss[:3]) + (', ...' if len(miss) > 3 else '')))
+        out.append(ds)
+    return (a, *out)
+
 
 SEED = 0
-N_FOLDS = 3
 N_CLASSES = 5
 BALANCED_CAP = 40000            # samples kept per design under sampling='balanced'
 SOFT_MS = (3, 8)
@@ -285,10 +304,10 @@ def load_graph(design):
     try:
         import dgl
     except (ImportError, OSError) as e:
-        venv_python = paths.TIMING_PREDICT_DIR / '.venv312' / 'Scripts' / 'python.exe'
+        venv_python = paths.VENV_PYTHON
         raise RuntimeError(
             'Building the feature cache for {!r} needs DGL 2.2.1, which only runs on Python <= 3.12 '
-            '(this is Python {}.{}).  Run this script with the TimingPredict venv instead:\n    {} {}'.format(
+            '(this is Python {}.{}).  Run this script with the project venv instead:\n    {} {}'.format(
                 design, sys.version_info[0], sys.version_info[1], venv_python,
                 os.path.basename(sys.argv[0]) or '<script>.py')) from e
     return dgl.load_graphs(os.path.join(dataset_path, '{}.graph.bin'.format(design)))[0][0]
@@ -571,23 +590,24 @@ def read_csv(path):
 
 # ============================================================ the search
 class Runner:
-    def __init__(self, task, out, quick, max_iter=None):
+    def __init__(self, task, out, quick, max_iter=None, approach=None):
         self.task, self.out, self.quick = task, out, quick
         # cap on Lloyd iterations / mini-batch epochs of every fit (None: SkKMeans defaults)
         self.max_iter = max_iter
         self.iter_kw = {} if max_iter is None else dict(max_iter=max_iter, max_epochs=max_iter)
-        self.train = list(QUICK_TRAIN) if quick else sorted(train_data_keys)
-        self.test = list(QUICK_TEST) if quick else sorted(test_data_keys)
+        self.approach, self.train, self.val, self.test = get_split(approach, quick)
         t = time.time()
-        self.data = {d: load_block(task, d) for d in self.train + self.test}
-        log('{} | engine {} | {} train designs ({} samples), {} test designs ({} samples) | max iter {} | {:.1f}s'.format(
-            task.title, ENGINE, len(self.train), sum(len(self.data[d]['y']) for d in self.train),
-            len(self.test), sum(len(self.data[d]['y']) for d in self.test),
-            'default' if max_iter is None else max_iter, time.time() - t))
+        self.data = {d: load_block(task, d) for d in self.train + self.val + self.test}
+        n = lambda ds: sum(len(self.data[d]['y']) for d in ds)
+        log('{} | engine {} | approach {} | {} train designs ({} samples), {} val ({}), {} test ({}) '
+            '| max iter {} | {:.1f}s'.format(
+                task.title, ENGINE, self.approach, len(self.train), n(self.train), len(self.val), n(self.val),
+                len(self.test), n(self.test), 'default' if max_iter is None else max_iter, time.time() - t))
+        log('  train: ' + ' '.join(self.train))
+        log('  val:   ' + ' '.join(self.val))
+        log('  test:  ' + ' '.join(self.test))
         cv = np.concatenate([task.class_value(self.data[d]['y']) for d in self.train])
         self.edges = np.quantile(cv, np.linspace(0, 1, N_CLASSES + 1)[1:-1])
-        by_size = sorted(self.train, key=lambda d: -len(self.data[d]['y']))
-        self.fold = {d: i % N_FOLDS for i, d in enumerate(by_size)}
         self.rows, self.per_design, self.done = [], [], {}
         self.t0 = time.time()
 
@@ -715,16 +735,10 @@ class Runner:
             return self.done[name]
         vid = len(self.done)
         t = time.time()
-        val = {}
-        for f in range(N_FOLDS):
-            fit = [d for d in self.train if self.fold[d] != f]
-            held = [d for d in self.train if self.fold[d] == f]
-            sc, _ = self.fit_eval(cfg, fit, {'val': held})
-            for key, s in sc.items():
-                val.setdefault(key, Score()).merge(s)
-        cv_s = time.time() - t
-        full, info = self.fit_eval(cfg, self.train, {'train': self.train, 'test': self.test})
-        scores = {**val, **full}
+        # one fit on the training designs, scored on the validation designs
+        # (which pick the variant) and the test designs (reported only)
+        scores, info = self.fit_eval(cfg, self.train, {'train': self.train, 'val': self.val, 'test': self.test})
+        eval_s = time.time() - t
         names = sorted({h for _, h in scores},
                        key=lambda h: (h == 'vote', HEADS.index(split_head(h)[0])
                                       if h != 'vote' else 0, h))
@@ -745,7 +759,7 @@ class Runner:
                        rss_after_fit_mb=info['rss_after_fit_mb'],
                        rss_after_inference_mb=info['rss_after_inference_mb'],
                        n_iter=info['n_iter'], inertia=info['inertia'],
-                       n_fit=info['n_fit'], cv_s=cv_s)
+                       n_fit=info['n_fit'], eval_s=eval_s)
             self.rows.append(row)
         self.done[name] = vid
         self.flush()
@@ -753,10 +767,10 @@ class Runner:
         primary = [r for r in mine if r['head_base'] in LOCAL_RIDGE_HEADS]
         b = max(primary, key=lambda r: r['val_r2'])
         log('[{:3}] {:8} {:48} ridge val R2 {:.4f}  test R2 {:.4f}  ({:18}) trad val {:.4f}  '
-            'cv {:5.0f}s fit {:5.1f}s it {:3}  [{:.0f} min]'.format(
+            'eval {:5.0f}s fit {:5.1f}s it {:3}  [{:.0f} min]'.format(
                 vid, stage, name, b['val_r2'], b['test_r2'], b['head'],
                 max(r['val_r2'] for r in mine if r['head_base'] == 'mean'),
-                cv_s, info['fit_s'], info['n_iter'], (time.time() - self.t0) / 60))
+                eval_s, info['fit_s'], info['n_iter'], (time.time() - self.t0) / 60))
         return vid
 
     def best(self, heads=None, rows=None):
@@ -884,15 +898,16 @@ class Runner:
                  **{'pred_{}'.format(i): te['pred'][h] for i, h in enumerate(heads)})
         np.savez(out / 'k5_test_clusters.npz', lab=info5['kept']['test']['lab'], xy=info5['kept']['test']['xy'])
         summary = dict(
-            task=task.title, engine=ENGINE, quick=self.quick, max_iter=self.max_iter,
+            task=task.title, engine=ENGINE, approach=self.approach, quick=self.quick, max_iter=self.max_iter,
             label_space=task.space if task.allpin else 'ns',
-            train_designs=self.train, test_designs=self.test,
+            train_designs=self.train, val_designs=self.val, test_designs=self.test,
             n_train_samples=int(sum(len(self.data[d]['y']) for d in self.train)),
+            n_val_samples=int(sum(len(self.data[d]['y']) for d in self.val)),
             n_test_samples=int(sum(len(self.data[d]['y']) for d in self.test)),
             classes=[dict(cls=names[i], edge_low_ns=float(([0] + list(self.edges))[i]))
                      for i in range(N_CLASSES)],
             class_edges_ns=[float(e) for e in self.edges],
-            selection_rule='highest mean per-design validation R2 among local ridge heads, 3-fold leave-designs-out CV on the training designs',
+            selection_rule='highest mean per-design validation R2 among local ridge heads on the paths.SPLITS validation designs',
             selected=sel, best_traditional_mean_head=trad, selected_cfg=cfg,
             plot_heads=heads, history_run=info['best_run'],
             n_variants=len(self.done), n_rows=len(self.rows),
@@ -1137,7 +1152,7 @@ def plots(c):
                    label='{}: {}'.format(lb, x['head']))
     lo = min(min(x['val_r2'] for x in reg), min(x['test_r2'] for x in reg))
     ax.plot([lo, 1], [lo, 1], color=MUTED, linewidth=0.8)
-    ax.set(xlabel='validation R2 (CV, mean per design)', ylabel='test R2 (mean per design)',
+    ax.set(xlabel='validation R2 (validation designs, mean per design)', ylabel='test R2 (mean per design)',
            title='Every variant: validation vs test')
     ax.legend(loc='lower right')
     fig.tight_layout()
@@ -1163,8 +1178,10 @@ def replot(task, out):
 
 def main(task, script):
     ap = argparse.ArgumentParser(description='k-means {} prediction ({} engine)'.format(task.title, ENGINE))
-    ap.add_argument('--quick', action='store_true', help='7 small designs and a small grid (a smoke test)')
-    ap.add_argument('--out', help='results directory (default results/<script>[_quick][_iter<N>])')
+    ap.add_argument('--approach', help='split from paths.SPLITS: 1, 2, bench, quick '
+                                       '(default paths.APPROACH / $STA_APPROACH)')
+    ap.add_argument('--quick', action='store_true', help='7 small designs and a small grid (= --approach quick)')
+    ap.add_argument('--out', help='results directory (default results/<script>_approach<A>[_iter<N>])')
     ap.add_argument('--max-iter', type=int, metavar='N',
                     help='cap every k-means fit at N Lloyd iterations / mini-batch epochs '
                          '(e.g. 4 for a short check run); default: run to convergence')
@@ -1172,13 +1189,15 @@ def main(task, script):
     args = ap.parse_args()
     if args.max_iter is not None and args.max_iter < 1:
         ap.error('--max-iter must be at least 1')
-    suffix = ('_quick' if args.quick else '') + ('' if args.max_iter is None else '_iter{}'.format(args.max_iter))
+    approach = paths.active_approach('quick' if args.quick else args.approach)
+    quick = args.quick or approach == 'quick'
+    suffix = '_approach{}'.format(approach) + ('' if args.max_iter is None else '_iter{}'.format(args.max_iter))
     out = Path(args.out) if args.out else Path(result_path) / (script + suffix)
     if args.replot:
         return replot(task, out)
     out.mkdir(parents=True, exist_ok=True)
     with tee.StdoutTee(str(out / 'stdout.log'), mode='w'):
-        r = Runner(task, out, args.quick, max_iter=args.max_iter)
+        r = Runner(task, out, quick, max_iter=args.max_iter, approach=approach)
         r.search()
         r.finish()
 
