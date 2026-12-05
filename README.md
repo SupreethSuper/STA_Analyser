@@ -19,7 +19,7 @@ and 7 held-out test designs. All model and data paths are centralized in
 The repository includes:
 
 - **Delay-bin classifiers:** Decision Tree, Random Forest, and multi-class
-  hyperdimensional (HD) classification in `slack_hd.py`.
+  hyperdimensional (HD) classification in `models/hd_rff.py`.
 - **K-means prediction baselines:** net-delay and cell-delay scripts with
   local Ridge regression heads as the primary prediction method.
 - **TimingGCN:** graph-based regression for net delay, cell delay, cone-relative
@@ -44,7 +44,7 @@ TimingPredict-compatible graph files, and shares the design split across the
 models. The pipeline runner launches model scripts and collects their
 summaries.
 
-<!-- mermaid-checked: no newline escapes, no em-dash/en-dash, no braces in labels, subgraphs use id["label"], arrow labels are quoted, all subgraphs closed by end, ids unique -->
+<!-- mermaid-checked: no \n, no em-dash/en-dash, no {} in labels, subgraphs are id["label"], arrows are -->|"label"|, all subgraphs closed by end, ids unique -->
 ```mermaid
 flowchart TD
     subgraph Inputs["Design and library inputs"]
@@ -53,14 +53,14 @@ flowchart TD
         Tech["LEF and min max Liberty"]
     end
     subgraph Build["Dataset construction"]
-        Builder["make_dataset.py and build_graph.py"]
+        Builder["preprocessing.make_dataset and build_graph"]
         Graphs["TimingPredict graph files"]
     end
     subgraph Modeling["Feature and model workflows"]
         Split["paths.py design splits"]
         Features["Shared arc feature extractors"]
         Classic["K-means, Tree, Forest, HD"]
-        GraphLoader["data_graph.py"]
+        GraphLoader["models.data_graph"]
         Gnn["TimingGCN"]
     end
     subgraph Outputs["Evaluation and artifacts"]
@@ -88,8 +88,8 @@ flowchart TD
 ```
 
 `paths.py` owns the sibling-directory paths, active split, and result roots.
-`make_dataset.py` uses `build_graph.py`, `sta_ref.py`, and the sky130 library
-to create the graph inputs. The classical models share feature extraction;
+`preprocessing.make_dataset` uses the graph builder, STA reference, and sky130
+library to create graph inputs. The classical models share feature extraction;
 TimingGCN consumes the graph directly. Outputs are written under `results/`.
 
 ## 3. Repository structure
@@ -97,22 +97,34 @@ TimingGCN consumes the graph directly. Outputs are written under `results/`.
 ```text
 STA_Analyser/
 |-- paths.py                     Shared paths, design groups, and splits
-|-- make_dataset.py              Build graph datasets from STA inputs
-|-- build_graph.py               Parse design and timing data into graphs
-|-- sta_ref.py                   Reference arrival-time propagation
-|-- liberty_lut.py               Liberty table feature support
-|-- data_graph.py                Load graphs for TimingGCN
-|-- model.py, device.py          TimingGCN and CPU/CUDA selection
-|-- k_means_net_delay.py         Net-delay K-means and prediction heads
-|-- k_means_Cell_delay.py        Cell-delay K-means and prediction heads
-|-- decision_tree.py             Decision Tree classifier
-|-- random_forest_baseline.py    Random Forest classifier
-|-- slack_hd.py                  Multi-class HD classifier
-|-- train_gnn.py                 Train and evaluate TimingGCN
-|-- gnn_runaway.py               Evaluate a saved TimingGCN checkpoint
 |-- run_pipeline.py              Run models and summarize outputs
-|-- compare_approaches.py        Compare GPU split approaches
-|-- openlane/                    GPU block preparation and collection helpers
+|-- models/
+|   |-- decision_tree.py         Decision Tree classifier
+|   |-- random_forest.py         Random Forest classifier
+|   |-- kmeans.py                Net-delay K-means and shared engine
+|   |-- kmeans_cell_delay.py     Cell-delay K-means wrapper
+|   |-- timing_gcn.py            TimingGCN architecture
+|   |-- train_timing_gcn.py      Train and evaluate TimingGCN
+|   |-- evaluate_timing_gcn.py   Evaluate a saved TimingGCN checkpoint
+|   |-- data_graph.py, device.py GNN data loading and device selection
+|   |-- tee.py                   Model log capture
+|   `-- hd_rff.py                Multi-class HD classifier
+|-- preprocessing/
+|   |-- build_graph.py           Parse design and timing data into graphs
+|   |-- make_dataset.py          Build graph datasets from STA inputs
+|   |-- liberty_lut.py           Liberty table feature support
+|   `-- sta_ref.py               Reference arrival-time propagation
+|-- evaluation/
+|   |-- compare_models.py        Compare GPU split approaches
+|   `-- check_tree_forest_output.py  Verify classifier outputs
+|-- openlane/
+|   |-- blocks.py                GPU block recipes
+|   |-- prep_block.py            Prepare RTL and LibreLane configuration
+|   |-- collect_block.py         Collect hardening outputs
+|   |-- fix_sv.py                SystemVerilog preprocessing helper
+|   |-- sta_dataset_style.tcl    OpenSTA dataset timing script
+|   `-- wrappers/                RTL wrapper sources
+|-- tools/verifier.py            Standalone ModelSim helper
 |-- results/                     Generated, gitignored experiment outputs
 |-- SlackHD_requirements.txt     Python 3.12 environment install commands
 |-- analysis.md                  Technical investigation notes
@@ -121,6 +133,11 @@ STA_Analyser/
 |-- README.md                    Project usage and current status
 `-- CHANGELOG.md                 Historical implementation notes
 ```
+
+The historical `odhd.py`/bipolar classifier, RL modules, unified
+`evaluation/metrics.py`, and `openlane/harden_all.sh` are not present in this
+checkout, so no placeholders are included. The active HD implementation is
+the RFF classifier in `models/hd_rff.py`.
 
 The sibling directories `netlists/` and `TimingPredict/` are data inputs, not
 subdirectories of this repository. This README is the canonical usage guide;
@@ -188,13 +205,13 @@ graphs, even when their features are extracted by a classical model.
 Build or refresh all benchmark graphs:
 
 ```powershell
-python .\make_dataset.py --benchmarks
+python -m preprocessing.make_dataset --benchmarks
 ```
 
 Build one benchmark graph:
 
 ```powershell
-python .\make_dataset.py spm
+python -m preprocessing.make_dataset spm
 ```
 
 Up-to-date graphs are skipped unless `--force` is supplied. Use
@@ -234,13 +251,13 @@ otherwise noted, `bench` is the default.
 ### Decision Tree
 
 ```powershell
-python .\decision_tree.py --approach bench --task both
+python -m models.decision_tree --approach bench --task both
 ```
 
 ### Random Forest
 
 ```powershell
-python .\random_forest_baseline.py --approach bench --task both --seeds 0 1 2 3 4 5 6
+python -m models.random_forest --approach bench --task both --seeds 0 1 2 3 4 5 6
 ```
 
 For a smaller check, add `--quick --task net`.
@@ -251,8 +268,8 @@ The local Ridge head is the primary prediction method; other prediction heads
 remain available in the results for comparison.
 
 ```powershell
-python .\k_means_net_delay.py --approach bench
-python .\k_means_Cell_delay.py --approach bench
+python -m models.kmeans --approach bench
+python -m models.kmeans_cell_delay --approach bench
 ```
 
 Use `--quick` for a smaller design/search run, or `--max-iter N` to cap
@@ -260,11 +277,11 @@ K-means iterations.
 
 ### Multi-class hyperdimensional classifier
 
-The current classifier is implemented in `slack_hd.py`. The legacy pipeline
+The current classifier is implemented in `models/hd_rff.py`. The legacy pipeline
 key remains `odhd`.
 
 ```powershell
-python .\slack_hd.py --approach bench --task both
+python -m models.hd_rff --approach bench --task both
 ```
 
 Use `--task net` or `--task cell` to run a single target, or `--quick` for a
@@ -273,7 +290,7 @@ smaller run.
 ### TimingGCN
 
 ```powershell
-python .\train_gnn.py --approach bench --epochs 100000 --eval-every 20
+python -m models.train_timing_gcn --approach bench --epochs 100000 --eval-every 20
 ```
 
 `--epochs` is a maximum; early stopping is disabled unless `--patience N` is
@@ -281,7 +298,7 @@ provided. The default validation interval is 20 epochs. To evaluate an
 existing checkpoint without training:
 
 ```powershell
-python .\gnn_runaway.py --approach bench --which best
+python -m models.evaluate_timing_gcn --approach bench --which best
 ```
 
 Use `--which last` or `--ckpt PATH` to select another checkpoint. The GNN's
@@ -348,7 +365,7 @@ registered blocks for one GPU group.
 After hardening has produced the block data, build the available GPU graphs:
 
 ```powershell
-python .\make_dataset.py --gpus
+python -m preprocessing.make_dataset --gpus
 ```
 
 This command skips blocks that do not have a hardened directory containing a
@@ -356,7 +373,7 @@ DEF file. To build a specific available block, pass its registered design
 name, for example:
 
 ```powershell
-python .\make_dataset.py tinygpu_top
+python -m preprocessing.make_dataset tinygpu_top
 ```
 
 Check that every design required by a GPU split has a graph before running

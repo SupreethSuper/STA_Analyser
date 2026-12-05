@@ -5,12 +5,12 @@
     ../.venv312/Scripts/python.exe run_pipeline.py --models gnn,dt
 
 Models (each runs in its own process, with this interpreter):
-  gnn          train_gnn.py           --epochs N --eval-every 1 (or --gnn-* options)
-  kmeans_net   k_means_net_delay.py   --max-iter N  (N = --epochs; omit --epochs to run to convergence)
-  kmeans_cell  k_means_Cell_delay.py  --max-iter N
-  dt           decision_tree.py       (no epochs: always a full fit)
-  rf           random_forest_baseline.py (no epochs: --rf-seeds / --rf-trees)
-  odhd         slack_hd.py            (multi-class hyperdimensional; fixed epochs)
+  gnn          models.train_timing_gcn       --epochs N --eval-every 1 (or --gnn-* options)
+  kmeans_net   models.kmeans                 --max-iter N  (N = --epochs; omit --epochs to run to convergence)
+  kmeans_cell  models.kmeans_cell_delay      --max-iter N
+  dt           models.decision_tree          (no epochs: always a full fit)
+  rf           models.random_forest          (no epochs: --rf-seeds / --rf-trees)
+  odhd         models.hd_rff                 (legacy key; multi-class HD classifier)
 
 Everything goes to results/pipeline_approach<A>[_ep<N>]/<model>/ (paths.RESULTS_DIR),
 plus pipeline_summary.json / .csv with the headline validation and test
@@ -54,9 +54,9 @@ EXPECTED['kmeans_cell'] = EXPECTED['kmeans_net']
 
 
 def command(model, approach, out, a):
-    py = [sys.executable, '-W', 'ignore']
+    py = [sys.executable, '-W', 'ignore', '-m']
     if model == 'gnn':
-        cmd = py + [str(HERE / 'train_gnn.py'), '--approach', approach, '--out', str(out)]
+        cmd = py + ['models.train_timing_gcn', '--approach', approach, '--out', str(out)]
         epochs = a.gnn_epochs if a.gnn_epochs is not None else a.epochs
         cmd += ['--epochs', str(epochs if epochs is not None else 100000)]
         eval_every = a.gnn_eval_every or (1 if (epochs or 0) <= 20 else 20)
@@ -65,23 +65,23 @@ def command(model, approach, out, a):
             cmd += ['--resident', str(a.gnn_resident)]
         return cmd
     if model in ('kmeans_net', 'kmeans_cell'):
-        script = 'k_means_net_delay.py' if model == 'kmeans_net' else 'k_means_Cell_delay.py'
-        cmd = py + [str(HERE / script), '--approach', approach, '--out', str(out)]
+        script = 'models.kmeans' if model == 'kmeans_net' else 'models.kmeans_cell_delay'
+        cmd = py + [script, '--approach', approach, '--out', str(out)]
         it = a.kmeans_max_iter if a.kmeans_max_iter is not None else a.epochs
         if it is not None:
             cmd += ['--max-iter', str(it)]
         return cmd
     if model == 'dt':
-        return py + [str(HERE / 'decision_tree.py'), '--approach', approach, '--out', str(out)]
+        return py + ['models.decision_tree', '--approach', approach, '--out', str(out)]
     if model == 'rf':
-        cmd = py + [str(HERE / 'random_forest_baseline.py'), '--approach', approach, '--out', str(out)]
+        cmd = py + ['models.random_forest', '--approach', approach, '--out', str(out)]
         if a.rf_seeds:
             cmd += ['--seeds'] + [str(s) for s in a.rf_seeds]
         if a.rf_trees:
             cmd += ['--n-estimators', str(a.rf_trees)]
         return cmd
     if model == 'odhd':
-        return py + [str(HERE / 'slack_hd.py'), '--approach', approach, '--out', str(out)]
+        return py + ['models.hd_rff', '--approach', approach, '--out', str(out)]
     raise ValueError(model)
 
 
@@ -210,7 +210,7 @@ def print_table(summary, log=print):
 
 
 def add_model_args(ap):
-    """Options shared with compare_approaches.py."""
+    """Options shared with evaluation.compare_models."""
     ap.add_argument('--epochs', type=int, help='GNN epochs and k-means iteration cap (e.g. 3); omit for full runs')
     ap.add_argument('--models', default=','.join(MODELS), help='comma list from ' + ','.join(MODELS))
     ap.add_argument('--gnn-epochs', type=int, help='override the GNN epoch count')

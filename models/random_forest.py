@@ -15,12 +15,12 @@ Examples
 --------
 Small end-to-end check (recommended first command):
 
-    ../.venv312/Scripts/python.exe random_forest_baseline.py --quick --task net --seeds 42
+    ../.venv312/Scripts/python.exe -m models.random_forest --quick --task net --seeds 42
 
 Full experiment on the active approach (paths.APPROACH), or a chosen one:
 
-    ../.venv312/Scripts/python.exe random_forest_baseline.py --task both --seeds 0 1 2 3 4 5 6
-    ../.venv312/Scripts/python.exe random_forest_baseline.py --approach 2
+    ../.venv312/Scripts/python.exe -m models.random_forest --task both --seeds 0 1 2 3 4 5 6
+    ../.venv312/Scripts/python.exe -m models.random_forest --approach 2
 """
 
 import argparse

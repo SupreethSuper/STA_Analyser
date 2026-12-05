@@ -4,7 +4,7 @@ Same scikit-learn model, heads, search, scoring and plots as the net-delay
 script (loaded from the path in paths.py); only the task differs.  One
 sample per cell arc (cell input pin -> cell output pin, the `cell_out` edges);
 the label is the arc's delay 4-vector `e_cell_delays` = [E_rise, E_fall,
-L_rise, L_fall] in ns, scored in ns as train_gnn.py trains it.  Heads are
+L_rise, L_fall] in ns, scored in ns as models.train_timing_gcn trains it. Heads are
 fitted in two target spaces, raw ns and asinh(ns / 10 ps), and every head
 appears once per space: 'ridge_l1[asinh]'.
 The shared engine selects local ridge heads as the primary prediction method;
@@ -12,7 +12,7 @@ other heads remain available for comparison.
 
 Features (pre-route only).  Every arc carries its own Liberty tables in the
 512-wide `ef` (8 tables of 7 x 7, index_1 = input slew, index_2 = output
-load; see liberty_lut.py).  A table only becomes a number once it is read at
+load; see preprocessing/liberty_lut.py). A table only becomes a number once it is read at
 an operating point, so the features read it the way an STA engine would:
 
   load      sum of the Liberty caps of the sink pins on the output net, plus
@@ -25,7 +25,7 @@ an operating point, so the features read it the way an STA engine would:
             (estimated slew, load), with linear extrapolation like STA tools
 
 Feature sets
-  lut_mean       the 8 table means (data_graph.py's DeepGCNII summary) + load
+  lut_mean       the 8 table means (models/data_graph.py's DeepGCNII summary) + load
   lut_load       the 4 delay tables at load, at three fixed slews
   lut_sta_a{i}   d_*, t_* at (estimated slew, load) with alpha_i, + context
   lut_sta_ctx    lut_sta_a1 + input pin cap, arcs per output pin, table means
@@ -34,12 +34,11 @@ Classes: 5 equal-frequency bins of max(L_rise, L_fall).  Results go to
 results/k_means_Cell_delay_approach<A>/.  The train / validation / test
 designs come from paths.py (--approach), exactly as in the net-delay script.
 
-    ../.venv312/Scripts/python.exe k_means_Cell_delay.py                  # paths.APPROACH split
-    ../.venv312/Scripts/python.exe k_means_Cell_delay.py --approach 2
-    ../.venv312/Scripts/python.exe k_means_Cell_delay.py --quick          # 7 small designs
+    ../.venv312/Scripts/python.exe -m models.kmeans_cell_delay
+    ../.venv312/Scripts/python.exe -m models.kmeans_cell_delay --approach 2
+    ../.venv312/Scripts/python.exe -m models.kmeans_cell_delay --quick
 """
 import importlib.util
-import os
 
 import numpy as np
 
@@ -227,4 +226,4 @@ class CellDelayTask:
 
 
 if __name__ == '__main__':
-    km.main(CellDelayTask(), os.path.splitext(os.path.basename(__file__))[0])   # results/<this file's name>/
+    km.main(CellDelayTask(), 'k_means_Cell_delay')  # preserve the established results directory name

@@ -10,8 +10,8 @@ under results/decision_tree_approach<A>/net_delay and .../cell_delay:
 metrics.csv (test designs + POOLED), val_metrics.csv (validation designs +
 POOLED), tuning.csv, pooled_predictions.csv and the plots.
 
-    ../.venv312/Scripts/python.exe decision_tree.py                 # paths.APPROACH
-    ../.venv312/Scripts/python.exe decision_tree.py --approach 2
+    ../.venv312/Scripts/python.exe -m models.decision_tree
+    ../.venv312/Scripts/python.exe -m models.decision_tree --approach 2
 """
 
 import argparse

@@ -5,12 +5,12 @@ MiniBatchKMeans, StandardScaler, NearestNeighbors, KNeighborsRegressor, Ridge)
 and the scores (r2_score, confusion_matrix, f1_score, ...), numpy for the
 array work.  Two scripts share it:
 
-    k_means_net_delay.py     net delay  (this file)
-    k_means_Cell_delay.py    cell delay (imports this file)
+    models.kmeans            net delay  (this module)
+    models.kmeans_cell_delay cell delay (imports this module)
 
 The task.  One sample per net arc (driver pin -> sink pin) of data/8_rat; the
 label is the arc's wire delay 4-vector [E_rise, E_fall, L_rise, L_fall] and
-it is scored, like train_gnn.py:test_netdelay, in the
+it is scored, like models.train_timing_gcn:test_netdelay, in the
 n_net_delays_log = log(1e-4 + d) + 7.6 space.  Features are pre-route only:
 placement geometry of the arc and its net, and Liberty pin capacitances.
 
@@ -41,10 +41,10 @@ regression head's prediction is binned the same way.
 Run with the project venv; the per-design feature cache needs torch/dgl once,
 after that only numpy, sklearn and matplotlib:
 
-    ../.venv312/Scripts/python.exe k_means_net_delay.py                  # paths.APPROACH split
-    ../.venv312/Scripts/python.exe k_means_net_delay.py --approach 2     # another split
-    ../.venv312/Scripts/python.exe k_means_net_delay.py --quick          # 7 small designs, small grid
-    ../.venv312/Scripts/python.exe k_means_net_delay.py --max-iter 3     # every fit capped at 3 iterations
+    ../.venv312/Scripts/python.exe -m models.kmeans
+    ../.venv312/Scripts/python.exe -m models.kmeans --approach 2
+    ../.venv312/Scripts/python.exe -m models.kmeans --quick
+    ../.venv312/Scripts/python.exe -m models.kmeans --max-iter 3
 """
 import argparse
 import csv
@@ -70,7 +70,7 @@ import paths
 # ---- every path is declared in paths.py ----
 dataset_path, cache_path, tee_path, result_path = paths.paths().dataset_files()
 
-sys.path.append(tee_path)   # so `import tee` finds tee.py (path from paths.py)
+sys.path.append(tee_path)   # so `import tee` finds models/tee.py
 import tee  # noqa: E402
 
 log = functools.partial(print, flush=True)
@@ -99,7 +99,7 @@ def get_split(approach=None, quick=False):
         if not ds:
             raise FileNotFoundError(
                 'approach {}: no {} design has a graph yet ({}). The GPU blocks need hardening first '
-                '(harden_all.sh / run_all_linux.sh on Linux, then make_dataset.py --all). Until then use '
+                '(the external hardening workflow on Linux, then preprocessing.make_dataset --all). Until then use '
                 '--approach bench (21 benchmarks) or --quick.'.format(
                     a, name, ', '.join(miss[:3]) + (', ...' if len(miss) > 3 else '')))
         out.append(ds)
@@ -327,7 +327,7 @@ def net_geometry(n, s, d, x, y, man):
 
 
 def netlog(y):
-    return np.log(1e-4 + y) + 7.6      # data_graph.py's n_net_delays_log
+    return np.log(1e-4 + y) + 7.6      # models/data_graph.py's n_net_delays_log
 
 
 def netlog_inv(t):
@@ -387,7 +387,7 @@ class NetDelayTask:
         return cols
 
     def allpin_r2(self, block, tf, pf):
-        """R^2 over every pin, as train_gnn.py:test_netdelay computes it: the
+        """R^2 over every pin, as models.train_timing_gcn:test_netdelay computes it: the
         pins no net arc lands on (drivers, primary inputs) carry the label of a
         zero delay, which their is_fanout bit predicts exactly."""
         n_other = 4 * (block['n_nodes'] - len(tf) // 4)
@@ -446,7 +446,7 @@ def design_scores(task, block, y_ns, p_ns, c_true, c_pred):
     tf = task.eval(y_ns).reshape(-1).astype(np.float64)
     pf = task.eval(p_ns).reshape(-1).astype(np.float64)
     rec['r2'] = r2_score(tf, pf)
-    # train_gnn.py's argument order, kept upstream to reproduce the paper (issue #7)
+    # The training module's argument order, kept upstream to reproduce the paper (issue #7)
     rec['r2_paper'] = r2_score(pf, tf)
     rec['mse'] = float(((tf - pf) ** 2).mean())
     rec['mae_ns'] = float(np.abs(p_ns - y_ns).mean())
@@ -1203,4 +1203,4 @@ def main(task, script):
 
 
 if __name__ == '__main__':
-    main(NetDelayTask(), os.path.splitext(os.path.basename(__file__))[0])   # results/<this file's name>/
+    main(NetDelayTask(), 'k_means_net_delay')  # preserve the established results directory name

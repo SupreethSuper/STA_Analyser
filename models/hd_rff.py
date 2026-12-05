@@ -40,9 +40,9 @@ Outputs, results/slack_hd_approach<A>/{net_delay,cell_delay}/:
   metadata.json, confusion_matrix.png, design_macro_f1.png,
   similarity_by_class.png (C1 vs non-C1 similarity margin)
 
-    ../.venv312/Scripts/python.exe slack_hd.py                 # paths.APPROACH
-    ../.venv312/Scripts/python.exe slack_hd.py --approach 2
-    ../.venv312/Scripts/python.exe slack_hd.py --quick         # 7 small designs, 2-candidate grid
+    ../.venv312/Scripts/python.exe -m models.hd_rff
+    ../.venv312/Scripts/python.exe -m models.hd_rff --approach 2
+    ../.venv312/Scripts/python.exe -m models.hd_rff --quick    # 7 small designs, 2-candidate grid
 """
 
 import argparse
@@ -64,7 +64,7 @@ from sklearn.feature_selection import mutual_info_classif
 from sklearn.preprocessing import QuantileTransformer
 
 import paths
-import decision_tree as dt
+from . import decision_tree as dt
 
 N_CLASSES = dt.N_CLASSES
 CLASS_LABELS = dt.CLASS_LABELS

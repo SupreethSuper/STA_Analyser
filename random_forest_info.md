@@ -7,8 +7,7 @@ cell-delay classification. It uses the existing `data/8_rat` graph dataset and
 the same feature extractors and fixed circuit split as the K-means experiments.
 
 The older `TimingPredict/train_stat_rf.py` cannot be used for this checkout
-because it depends on the unavailable `data/4_netstat` dataset. The working
-baseline is implemented in `random_forest_baseline.py`.
+because it depends on the unavailable `data/4_netstat` dataset. The working baseline is implemented in `models/random_forest.py`.
 
 ## Method
 
@@ -37,15 +36,15 @@ baseline is implemented in `random_forest_baseline.py`.
 ## Full-run commands
 
 ```powershell
-python .\random_forest_baseline.py --task net --seeds 0 1 2 3 4 5 6 --jobs 4
-python .\random_forest_baseline.py --task cell --seeds 0 1 2 3 4 5 6 --jobs 4
+python -m models.random_forest --task net --seeds 0 1 2 3 4 5 6 --jobs 4
+python -m models.random_forest --task cell --seeds 0 1 2 3 4 5 6 --jobs 4
 ```
 
 The small end-to-end smoke test is:
 
 ```powershell
-python .\random_forest_baseline.py --quick --task net --seeds 42 --jobs 4
-python .\random_forest_baseline.py --quick --task cell --seeds 42 --jobs 4
+python -m models.random_forest --quick --task net --seeds 42 --jobs 4
+python -m models.random_forest --quick --task cell --seeds 42 --jobs 4
 ```
 
 ## Results

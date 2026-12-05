@@ -1,8 +1,8 @@
 """Decide between split approach 1 and 2 (paths.SPLITS) by running every model on both.
 
-    ../.venv312/Scripts/python.exe compare_approaches.py                  # run both, then vote
-    ../.venv312/Scripts/python.exe compare_approaches.py --apply          # ...and write the winner to paths.APPROACH
-    ../.venv312/Scripts/python.exe compare_approaches.py --verdict-only   # re-vote on finished runs
+    ../.venv312/Scripts/python.exe -m evaluation.compare_models
+    ../.venv312/Scripts/python.exe -m evaluation.compare_models --apply
+    ../.venv312/Scripts/python.exe -m evaluation.compare_models --verdict-only
 
 Each approach runs through run_pipeline.run() into
 results/approach_comparison/approach<A>/.  The classical models run in full;

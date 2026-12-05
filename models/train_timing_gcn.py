@@ -19,7 +19,7 @@ cone-relative arrival time + transformed slew). What changed:
     improvement stop training early.  The reported best_epoch is the "optimum
     epoch" for a long run;
   * the final test uses best.pth, never the last epoch;
-  * CPU or GPU via device.py; outputs to results/gnn_approach<N>/ (paths.py):
+  * CPU or GPU via models/device.py; outputs to results/gnn_approach<N>/ (paths.py):
         history.csv      losses per evaluation (train / val)
         per_design.csv   R2 + MSE per design and split (arrival time, net, cell delay)
         summary.json     split, best_epoch, mean test/val R2, timings
@@ -32,9 +32,9 @@ R2 is reported both ways: `r2` = r2_score(truth, pred) (correct), and
 `r2_paper` = r2_score(pred, truth), the argument order the paper used (see
 TimingPredict issue #7), for comparison with published numbers.
 
-    ../.venv312/Scripts/python.exe train_gnn.py --epochs 3 --eval-every 1          # short check
-    ../.venv312/Scripts/python.exe train_gnn.py --epochs 100000 --patience 50      # full run
-    ../.venv312/Scripts/python.exe train_gnn.py --test-only results/gnn_approach1/checkpoints/best.pth
+    ../.venv312/Scripts/python.exe -m models.train_timing_gcn --epochs 3 --eval-every 1
+    ../.venv312/Scripts/python.exe -m models.train_timing_gcn --epochs 100000 --patience 50
+    ../.venv312/Scripts/python.exe -m models.train_timing_gcn --test-only results/gnn_approach1/checkpoints/best.pth
 """
 import argparse
 import csv
@@ -46,17 +46,17 @@ import time
 from pathlib import Path
 
 import paths
-paths.ensure_venv('dgl')        # `python train_gnn.py` with the system Python -> re-run in ../.venv312
+paths.ensure_venv('dgl')        # module invocation is repeated in ../.venv312 if needed
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from sklearn.metrics import r2_score
 
-import tee
-from data_graph import load_split
-from device import DEV, sync
-from model import TimingGCN
+from . import tee
+from .data_graph import load_split
+from .device import DEV, sync
+from .timing_gcn import TimingGCN
 
 
 def get_parser():

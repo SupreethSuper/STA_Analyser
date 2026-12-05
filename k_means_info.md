@@ -10,14 +10,14 @@ C5      >708ps
 
 clusters into 4096 clusters
 
-There are 2 files
-1. k_means_Cell_delay.py
-2. k_means_net_delay.py
+The K-means code is organized into two model modules:
+1. `models/kmeans_cell_delay.py`
+2. `models/kmeans.py` (shared engine and net-delay task)
 
 
 File names are self explanatory
 
-The file : k_means_Cell_delay.py is importing file paths.py
+`models/kmeans_cell_delay.py` resolves the shared engine through `paths.py`.
 paths.py is a file, that keeps the file paths, so that, if any file error, python can point to that import statement
 
 Hence, any changes in file path, is just to be done in paths.py, and the program handles the rest

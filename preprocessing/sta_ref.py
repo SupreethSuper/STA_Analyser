@@ -114,7 +114,7 @@ def propagate(n, net_edges, cell_edges, cell_senses):
             i = nxt[i]
 
     # pins no path ever reached: the authors leave such strays at a sentinel
-    # that data_graph.py masks out via abs(n_ats) > 1e20
+    # that models/data_graph.py masks out via abs(n_ats) > 1e20
     SENTINEL = 1e30
     stray = 0
     for a in at:

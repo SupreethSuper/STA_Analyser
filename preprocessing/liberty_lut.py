@@ -13,7 +13,7 @@ sky130's delay tables use the `del_1_7_7` template and are natively 7x7 with
 index_1 = input_net_transition and index_2 = total_output_net_capacitance, so
 no resampling is required.
 
-Usage:  python -I liberty_lut.py <dataset_root> [<cache.pkl>]
+Usage:  python -I preprocessing/liberty_lut.py <dataset_root> [<cache.pkl>]
 """
 import pickle
 import re
